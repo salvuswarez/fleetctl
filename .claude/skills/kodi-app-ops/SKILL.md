@@ -186,6 +186,24 @@ Device-local media belongs in `userdata/sources.xml` only, browsed through **Vid
 no network, per-device. Content type and scraping deliberately unset. Before adding any source to a
 Kodi library, check `advancedsettings.xml` for a shared `<videodatabase>`.
 
+**The Deck is the exception: it is local-only.** It travels, so `profiles/deck.yml` strips every
+home-network reference the gold capture carries. `<videodatabase>` is not the only one, and
+removing it alone still leaves the device dialing home:
+
+| Reference | Reaches | Removed by |
+|---|---|---|
+| `advancedsettings.xml` `<videodatabase>` | MariaDB | `remove_advanced_settings` |
+| `service.watchedlist` `db_format=1` (0 = File, 1 = MySQL) | MariaDB, at start and every 24h | `apply_settings` |
+| `sources.xml` video sources (four: each share under two names) | SMB | `remove_network_sources` |
+| TMDbHelper / Umbrella .strm library paths; TMDbHelper rewrites them nightly | SMB | `apply_settings`, repointed to the SD card |
+| `passwords.xml`, `mediasources.xml`, `wakeonlan.xml` | SMB login, router | `remove_files` |
+| `powermanagement.wakeonaccess` | wake-on-LAN to the router | `apply_settings` |
+
+The cost: the Deck's library and watched state live in `userdata/Database/`, and a deploy replaces
+`userdata/` wholesale, so **they reset at every redeploy**. When a new capture gains another
+network reference, the test that guards this is `tests/unit/apps/test_kodi_local_only.py`; extend
+its fixture from a real build, not from memory.
+
 That backend is Entware-hosted MariaDB (3306) and SMB (445) on the router, and it fails independently
 of fleetctl — so a Kodi symptom that looks like a deploy bug ("watchedlist won't sync", "library is
 empty") is very often the shared infrastructure being down. TCP-test both ports on the router before

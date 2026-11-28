@@ -13,12 +13,12 @@ from fleetctl.apps.kodi import base_image, caches, device_config, health, launch
 from fleetctl.apps.kodi.merging import deep_merge
 from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE
 from fleetctl.apps.kodi.transforms.addons import PruneAddons
-from fleetctl.apps.kodi.transforms.advanced import RemoveThumbnailSubstitution
+from fleetctl.apps.kodi.transforms.advanced import RemoveAdvancedSettings, RemoveThumbnailSubstitution
 from fleetctl.apps.kodi.transforms.device_settings import DEVICE_SETTINGS, StripDeviceSettings
-from fleetctl.apps.kodi.transforms.files import ShipFiles
+from fleetctl.apps.kodi.transforms.files import RemoveFiles, ShipFiles
 from fleetctl.apps.kodi.transforms.hub_layout import DEFAULT_LAYOUT, ApplyHubLayout
 from fleetctl.apps.kodi.transforms.settings import ApplySettings
-from fleetctl.apps.kodi.transforms.sources import AddVideoSources
+from fleetctl.apps.kodi.transforms.sources import AddVideoSources, RemoveNetworkSources
 from fleetctl.apps.kodi.transforms.view_types import ApplyViewTypes
 from fleetctl.core.errors import FleetError
 from fleetctl.core.registry import RegisteredStep
@@ -94,17 +94,28 @@ def _chain(recipe: Mapping[str, Any]) -> tuple[ProfileTransform, ...]:
             settings=tuple(strip.get("settings", DEVICE_SETTINGS)),
             drop_calibration=bool(strip.get("drop_calibration", True)),
         ),
-        ApplySettings(overrides=settings.get("settings", {})),
     ]
+    # Before shipping, so a recipe that removes a file and ships its
+    # replacement ends with the replacement.
+    removed = recipe.get("remove_files") or {}
+    if removed.get("paths"):
+        chain.append(RemoveFiles(paths=tuple(removed["paths"])))
     # Before the file-editing transforms below, so a shipped file can then
     # be adjusted rather than overwriting one they just corrected.
     shipped = recipe.get("ship_files") or {}
     if shipped.get("files"):
-        chain.insert(2, ShipFiles(files=dict(shipped["files"])))
+        chain.append(ShipFiles(files=dict(shipped["files"])))
+    chain.append(ApplySettings(overrides=settings.get("settings", {})))
 
+    network_sources = recipe.get("remove_network_sources") or {}
+    if network_sources.get("schemes"):
+        chain.append(RemoveNetworkSources(schemes=tuple(network_sources["schemes"])))
     video_sources = recipe.get("add_video_sources") or {}
     if video_sources.get("sources"):
         chain.append(AddVideoSources(sources=tuple(video_sources["sources"])))
+    advanced = recipe.get("remove_advanced_settings") or {}
+    if advanced.get("elements"):
+        chain.append(RemoveAdvancedSettings(elements=tuple(advanced["elements"])))
     if thumbnails is not None:
         chain.append(RemoveThumbnailSubstitution())
     if views:

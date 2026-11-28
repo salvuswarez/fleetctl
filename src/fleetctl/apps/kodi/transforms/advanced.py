@@ -65,3 +65,59 @@ class RemoveThumbnailSubstitution:
         if changes:
             tree.write(path, encoding="utf-8", xml_declaration=True)
         return changes
+
+
+@dataclass(frozen=True, slots=True)
+class RemoveAdvancedSettings:
+    """Drop whole top-level blocks from `advancedsettings.xml`.
+
+    Exists for a device that must work away from home. The captured file's
+    `<videodatabase>` points the library at MySQL on the router, so Kodi dials
+    that server at every start and a device off the home network has no
+    library at all. With the block gone Kodi falls back to its own SQLite
+    database under `userdata/Database/`. The rest of the file — network
+    timeouts, GUI tweaks — still applies, which is why this removes named
+    elements rather than the file.
+
+    **PARAMETERS:**
+        `elements` (tuple[str, ...]): Tags of the top-level elements to remove, e.g. ``videodatabase``.  <br>
+    """
+
+    elements: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        """RETURNS: str: Short identifier for logs and audit records."""
+        return "remove_advanced_settings"
+
+    def apply(self, profile: Path, config: Mapping[str, Any]) -> list[str]:
+        """Remove every top-level element whose tag is configured.
+
+        **PARAMETERS:**
+            `profile` (Path): Extracted profile directory.  <br>
+            `config` (Mapping[str, Any]): May supply `elements`, overriding this instance's tuple.  <br>
+
+        **RETURNS:**
+            `list[str]`: One description per removed element. Empty when the file is absent, unparseable, or holds none of them.  <br>
+        """
+        elements = tuple(str(tag) for tag in config.get("elements", self.elements))
+        path = profile / "userdata" / ADVANCED_SETTINGS
+        if not elements or not path.is_file():
+            return []
+
+        try:
+            tree = ElementTree.parse(path)
+        except ElementTree.ParseError as exc:
+            LOGGER.warning("Could not parse %s, leaving it alone: %s", ADVANCED_SETTINGS, exc)
+            return []
+
+        root = tree.getroot()
+        changes: list[str] = []
+        for tag in elements:
+            for node in root.findall(tag):
+                root.remove(node)
+                changes.append(f"{ADVANCED_SETTINGS}: removed <{tag}>")
+
+        if changes:
+            tree.write(path, encoding="utf-8", xml_declaration=True)
+        return changes

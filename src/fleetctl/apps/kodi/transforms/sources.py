@@ -88,6 +88,64 @@ class AddVideoSources:
         return changes
 
 
+@dataclass(frozen=True, slots=True)
+class RemoveNetworkSources:
+    """Remove every source in `sources.xml` that lives on a network share.
+
+    For a device that leaves the house. Browsing a source on an unreachable
+    share is not a clean failure in Kodi: it stalls on the SMB timeout first.
+    Every section is checked — `video`, `files`, `music` and the rest — since
+    Kodi lets a user add a share under any of them, and one missed source is
+    enough to stall the browser.
+
+    **PARAMETERS:**
+        `schemes` (tuple[str, ...]): URL schemes that mark a network source, e.g. ``smb``. Matched case-insensitively.  <br>
+    """
+
+    schemes: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        """RETURNS: str: Short identifier for logs and audit records."""
+        return "remove_network_sources"
+
+    def apply(self, profile: Path, config: Mapping[str, Any]) -> list[str]:
+        """Drop each source with any path on a configured scheme.
+
+        **PARAMETERS:**
+            `profile` (Path): Extracted profile directory.  <br>
+            `config` (Mapping[str, Any]): May supply `schemes`, overriding this instance's tuple.  <br>
+
+        **RETURNS:**
+            `list[str]`: One description per removed source. Empty when the file is absent, unparseable, or has no network source.  <br>
+        """
+        prefixes = tuple(f"{str(scheme).lower().rstrip(':/')}://" for scheme in config.get("schemes", self.schemes))
+        path = profile / "userdata" / SOURCES
+        if not prefixes or not path.is_file():
+            return []
+
+        try:
+            tree = ElementTree.parse(path)
+        except ElementTree.ParseError as exc:
+            LOGGER.warning("Could not parse %s, leaving it alone: %s", SOURCES, exc)
+            return []
+
+        changes: list[str] = []
+        for section in tree.getroot():
+            for source in list(section.findall("source")):
+                # A multi-path source with even one share among its paths
+                # still reaches for it, so one match is enough.
+                locations = [(element.text or "").strip().lower() for element in source.findall("path")]
+                if any(location.startswith(prefixes) for location in locations):
+                    section.remove(source)
+                    changes.append(f"{SOURCES}: removed {section.tag} source {source.findtext('name') or '(unnamed)'}")
+
+        if changes:
+            ElementTree.indent(tree, space="    ")
+            tree.write(path, encoding="utf-8", xml_declaration=True)
+        return changes
+
+
 def _append(video: ElementTree.Element, label: str, location: str, thumbnail: str) -> None:
     """Append one `<source>` element in the shape Kodi writes."""
     source = ElementTree.SubElement(video, "source")
