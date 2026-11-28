@@ -27,7 +27,10 @@ def test_the_deck_profile_inherits_golds_settings() -> None:
     gold, deck = KodiApp("gold").recipe, KodiApp("deck").recipe
 
     # Assert
-    assert deck["apply_settings"] == gold["apply_settings"]
+    # The Deck adds local-only settings of its own, but every one gold sets
+    # still reaches it with gold's value.
+    for relative, entries in gold["apply_settings"]["settings"].items():
+        assert {key: deck["apply_settings"]["settings"][relative][key] for key in entries} == entries
     assert deck["apply_view_types"] == gold["apply_view_types"]
     # The hub layout is deliberately not inherited: the Deck's variant adds
     # rows for folders that exist on no other device.

@@ -36,12 +36,70 @@ ship_files:
   files:
     userdata/keymaps/steamdeck.xml: steamdeck-keymap.xml
 
+# LOCAL ONLY. The Deck leaves the house, so its Kodi must start and work with
+# nothing from the home network: no MariaDB library, no SMB share, no router.
+# Everything below removes a reference the gold capture carries, found by
+# reading a real Deck build (2026-08-12) rather than assumed.
+#
+# The cost: the library and watched state live in `userdata/Database/`, and a
+# deploy replaces `userdata/` wholesale — so on this device they reset at
+# every redeploy, where on the rest of the fleet they live on the router.
+
+# `<videodatabase>` points the library at MySQL on the router; without it Kodi
+# uses its local SQLite database. `musicdatabase` is not in the capture today,
+# and is listed so a future capture that gains one cannot reconnect the Deck.
+remove_advanced_settings:
+  elements:
+    - videodatabase
+    - musicdatabase
+
+# Four video sources on the home share: Movies and TV Shows, each listed twice
+# under different names. Every section is checked, not only `video`.
+remove_network_sources:
+  schemes:
+    - smb
+    - nfs
+
+# The home share's login, its network-location bookmark, and the router's
+# wake-on-LAN entry. Kodi writes the last one itself after reaching a server.
+remove_files:
+  paths:
+    - userdata/passwords.xml
+    - userdata/mediasources.xml
+    - userdata/wakeonlan.xml
+
+# Merged key by key into gold's `apply_settings`, which still applies in full.
+apply_settings:
+  settings:
+    guisettings.xml:
+      # Sends a wake-on-LAN packet to a server before every access to it.
+      powermanagement.wakeonaccess: "false"
+
+    addon_data/service.watchedlist/settings.xml:
+      # 0 = File (local SQLite), 1 = MySQL — read off the addon's own
+      # `resources/settings.xml`. At 1 it syncs to MariaDB at every start and
+      # every 24h. The server and password are blanked as well: unused at 0,
+      # and a credential has no business on a device that travels.
+      db_format: "0"
+      mysql_server: ""
+      mysql_user: ""
+      mysql_pass: ""
+
+    # Both addons wrote their .strm library onto the home share. TMDbHelper's
+    # `library_autoupdate` rewrites it nightly, so left alone it reaches for
+    # the share on its own. On the SD card, beside the downloads, so the files
+    # survive a redeploy even though the library index does not.
+    addon_data/plugin.video.themoviedb.helper/settings.xml:
+      movies_library: "/run/media/deck/SC400/kodi/Library/Movies/"
+      tvshows_library: "/run/media/deck/SC400/kodi/Library/TVShows/"
+    addon_data/plugin.video.umbrella/settings.xml:
+      library.movie: "/run/media/deck/SC400/kodi/Library/Movies/"
+      library.tv: "/run/media/deck/SC400/kodi/Library/TVShows/"
+
 # Where Umbrella's downloads land, so they are browsable under Videos → Files.
 #
-# Deliberately sources only, never scraped into the library: the video database
-# is shared MySQL on the router, so it needs the network — useless offline,
-# which is the whole point of downloading — and a device-local path written
-# there resolves on no other device in the fleet.
+# Sources only, never scraped into the library: the library index is reset by
+# every redeploy (above), and the hub rows read these folders directly.
 # Adds the two download rows to the home hub; everything else is inherited.
 apply_hub_layout:
   layout: arctic-fuse-3-deck

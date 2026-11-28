@@ -54,7 +54,7 @@ class ShipFiles:
 
         changes: list[str] = []
         for destination, source in dict(wanted).items():
-            target = _resolve(profile, str(destination))
+            target = _resolve(profile, str(destination), owner=self.name)
             payload = _read(str(source))
             target.parent.mkdir(parents=True, exist_ok=True)
             existed = target.exists()
@@ -63,21 +63,68 @@ class ShipFiles:
         return changes
 
 
-def _resolve(profile: Path, destination: str) -> Path:
-    """Resolve a profile-relative destination.
+@dataclass(frozen=True, slots=True)
+class RemoveFiles:
+    """Delete whole files a capture carried that one profile must not.
+
+    The counterpart of `ShipFiles`, for files that are wrong in their entirety
+    rather than in one setting. A Deck that leaves the house has no use for
+    `passwords.xml` (the home share's login), `mediasources.xml` (its network
+    locations) or `wakeonlan.xml` (the server Kodi wakes before reaching it) —
+    and the first is a credential that should not travel at all.
+
+    **PARAMETERS:**
+        `paths` (tuple[str, ...]): Profile-relative files to delete.  <br>
+    """
+
+    paths: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        """RETURNS: str: Short identifier for logs and audit records."""
+        return "remove_files"
+
+    def apply(self, profile: Path, config: Mapping[str, Any]) -> list[str]:
+        """Delete each configured file that is present.
+
+        **PARAMETERS:**
+            `profile` (Path): Extracted profile directory.  <br>
+            `config` (Mapping[str, Any]): May supply `paths`, overriding this instance's tuple.  <br>
+
+        **RETURNS:**
+            `list[str]`: One description per file deleted. A file already absent is skipped — the profile is already in the state asked for.  <br>
+
+        **RAISES:**
+            `FleetError`: If a path escapes the profile or names a directory. Deleting a tree is a far larger act than this recipe key suggests, so it is refused rather than done.  <br>
+        """
+        changes: list[str] = []
+        for relative in config.get("paths", self.paths):
+            target = _resolve(profile, str(relative), owner=self.name)
+            if target.is_dir():
+                raise FleetError(f"remove_files removes files, not directories: {relative!r}")
+            if not target.exists():
+                LOGGER.debug("Already absent, skipping: %s", relative)
+                continue
+            target.unlink()
+            changes.append(f"removed {relative}")
+        return changes
+
+
+def _resolve(profile: Path, destination: str, *, owner: str) -> Path:
+    """Resolve a profile-relative path.
 
     **RETURNS:**
         `Path`: Absolute path inside `profile`.  <br>
 
     **RAISES:**
-        `FleetError`: If `destination` is absolute or climbs out of the profile.  <br>
+        `FleetError`: If `destination` is absolute or climbs out of the profile. `owner` names the recipe key in the message.  <br>
     """
     candidate = Path(destination)
     if candidate.is_absolute():
-        raise FleetError(f"ship_files destination must be profile-relative, got {destination!r}")
+        raise FleetError(f"{owner} path must be profile-relative, got {destination!r}")
     resolved = (profile / candidate).resolve()
     if not resolved.is_relative_to(profile.resolve()):
-        raise FleetError(f"ship_files destination escapes the profile: {destination!r}")
+        raise FleetError(f"{owner} path escapes the profile: {destination!r}")
     return resolved
 
 
