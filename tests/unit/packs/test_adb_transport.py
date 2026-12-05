@@ -11,6 +11,7 @@ import hashlib
 import os
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -397,31 +398,84 @@ def test_the_private_key_is_never_written_to_an_audit_record(tmp_path: Path) -> 
     assert private.strip().splitlines()[1] not in serialized
 
 
+class _Socket:
+    """Stands in for adb_shell's private TcpTransport: the handshake's own socket."""
+
+    def __init__(self, refuses: bool) -> None:
+        self.refuses = refuses
+        self.timeouts: list[float | None] = []
+
+    def connect(self, transport_timeout_s: float | None) -> None:
+        self.timeouts.append(transport_timeout_s)
+        if self.refuses:
+            raise ConnectionRefusedError("Connection refused")
+
+    def bulk_read(self, numbytes: int, transport_timeout_s: float | None) -> bytes:
+        return b"x" * numbytes
+
+
+class _SocketedDevice:
+    """Stands in for AdbDeviceTcp with adb_shell's internals, so the transport reads reachability off the handshake's own socket."""
+
+    refuses = False
+    last: "_SocketedDevice | None" = None
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self._io_manager = SimpleNamespace(_transport=_Socket(type(self).refuses))
+        type(self).last = self
+
+    def connect(self, transport_timeout_s: float | None = None, **kwargs: object) -> None:
+        from adb_shell.exceptions import DeviceAuthError
+
+        self._io_manager._transport.connect(transport_timeout_s)
+        raise DeviceAuthError("Device authentication failed")
+
+
+def _socketed(monkeypatch: pytest.MonkeyPatch, *, refuses: bool) -> None:
+    import adb_shell.adb_device
+
+    monkeypatch.setattr(_SocketedDevice, "refuses", refuses)
+    monkeypatch.setattr(adb_shell.adb_device, "AdbDeviceTcp", _SocketedDevice)
+
+
 def test_a_listening_device_that_rejects_the_handshake_is_reported_as_unauthorized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """ "Nothing there" and "it refused my key" need different actions, and
     only the second is fixable by the user."""
     # Arrange
     from fleetctl.core.errors import DeviceUnauthorizedError
 
-    transport = AdbTransport("192.168.1.79", AdbKeyStore(tmp_path / "keys"))
-    monkeypatch.setattr(transport, "is_online", lambda timeout_s=3.0: True)
+    _socketed(monkeypatch, refuses=False)
+    transport = AdbTransport("192.168.1.50", AdbKeyStore(tmp_path / "keys"))
+    probes: list[float] = []
+
+    def _probe(timeout_s: float = 3.0) -> bool:
+        probes.append(timeout_s)
+        return True
+
+    monkeypatch.setattr(transport, "is_online", _probe)
 
     # Act / Assert
     with pytest.raises(DeviceUnauthorizedError):
         transport.connect()
+    # No separate probe connection: a one-connection-at-a-time daemon (a Fire
+    # TV AFTS) hung up the handshake that followed one, two times in three.
+    assert probes == []
+    # The handshake's own socket opens with the probe's short timeout instead.
+    assert _SocketedDevice.last is not None and _SocketedDevice.last._io_manager._transport.timeouts == [2.0]
 
 
 def test_an_address_with_nothing_listening_is_a_plain_transport_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Arrange
     from fleetctl.core.errors import DeviceUnauthorizedError
 
-    transport = AdbTransport("192.168.1.7", AdbKeyStore(tmp_path / "keys"))
-    monkeypatch.setattr(transport, "is_online", lambda timeout_s=3.0: False)
+    _socketed(monkeypatch, refuses=True)
+    transport = AdbTransport("192.168.1.50", AdbKeyStore(tmp_path / "keys"))
 
     # Act / Assert
     with pytest.raises(TransportError) as caught:
         transport.connect()
     assert not isinstance(caught.value, DeviceUnauthorizedError)
+    assert "not reachable on port 5555" in str(caught.value)
 
 
 class _HandshakeFails:
@@ -491,6 +545,8 @@ def test_a_device_that_hangs_up_before_asking_is_not_blamed_on_the_key(tmp_path:
     # Assert
     message = str(caught.value)
     assert "closed it before asking for a key" in message and "did not authorize" not in message
+    # Names the cause found on real hardware first, then the device-side fix.
+    assert "another ADB client already holds its only session" in message and "Developer Options" in message
     assert not isinstance(caught.value, DeviceHandshakeTimeoutError)
     # Still recorded by discovery as a host that answered and needs a person.
     assert isinstance(caught.value, DeviceUnauthorizedError)

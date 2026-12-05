@@ -87,26 +87,33 @@ class DeviceHandshakeTimeoutError(DeviceUnauthorizedError):
 class DeviceClosedHandshakeError(DeviceUnauthorizedError):
     """The device accepted the connection, then closed it before asking for a key.
 
-    A device in this state never shows a key prompt, whoever connects: its
-    debugging service is listening but not serving. A Fire TV did exactly
-    this — the official `adb` client got "failed to connect" and "offline"
-    from it too — while being recorded as having refused this key and then as
-    a prompt nobody accepted. Still a `DeviceUnauthorizedError`, so discovery
-    goes on recording a host that answered and needs a person's attention.
+    No key prompt can appear, whoever connects. The cause found on real
+    hardware was not a broken device: a Fire TV serves one debugging session
+    at a time, and another client (Home Assistant's Android TV integration)
+    was holding it, so every other connection was accepted and dropped before
+    a byte was read — the official `adb` client got "failed to connect" and
+    "offline" too. It was recorded as having refused this key, then reported
+    as a prompt nobody accepted. Still a `DeviceUnauthorizedError`, so
+    discovery goes on recording a host that answered and needs a person.
 
     **PARAMETERS:**
         `target` (str): Address or id of the device involved.  <br>
         `detail` (str): What the underlying transport reported.  <br>
+        `likely_cause` (str): What to check first, in the platform's own terms. Defaults to a generic sentence; a transport that knows its protocol names the client and the setting.  <br>
     """
 
-    def __init__(self, target: str, detail: str = "") -> None:
+    def __init__(self, target: str, detail: str = "", *, likely_cause: str = "") -> None:
+        cause = likely_cause or (
+            "Most likely another client already holds its only debugging session: disconnect that client and retry. "
+            "If nothing else connects to it, turn debugging off and on again on the device, or restart it"
+        )
         TransportError.__init__(
             self,
-            f"{target} accepted the connection and closed it before asking for a key, so no prompt can appear: its debugging "
-            f"service is not serving connections. Turn debugging off and on again on the device, or restart it" + (f" ({detail})" if detail else ""),
+            f"{target} accepted the connection and closed it before asking for a key, so no prompt can appear. {cause}" + (f" ({detail})" if detail else ""),
             target=target,
         )
         self.detail = detail
+        self.likely_cause = cause
 
 
 class UnsupportedCapabilityError(TransportError):

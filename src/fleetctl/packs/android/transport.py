@@ -30,6 +30,9 @@ _SHELL_TIMEOUT_S = 60.0
 # How long the key handshake gets. Also how long a device showing its key prompt
 # waits for someone to accept it before this side gives up.
 _AUTH_TIMEOUT_S = 10.0
+# How long a TCP connect to the ADB port gets before the host counts as not
+# listening. Short, because a powered-off device is the common case.
+_REACH_TIMEOUT_S = 2.0
 _TRANSFER_TIMEOUT_S = 180.0
 # Floor throughput used to scale a transfer timeout by payload size, on top of
 # the flat allowance above. Deliberately pessimistic — netcat measured 5-12
@@ -111,17 +114,14 @@ class AdbTransport:
         """
         from adb_shell.adb_device import AdbDeviceTcp
 
-        # Checked *before* the handshake, not after. A failed handshake can
-        # leave the port briefly unusable, so probing afterwards would report
-        # a device that refused the key as simply absent, at random.
-        was_listening = self.is_online(timeout_s=2.0)
-        if not was_listening:
-            # Nothing is listening, so the handshake cannot succeed — and
-            # attempting it anyway blocks for the transport timeout while a
-            # queued operation sits RUNNING, producing no output and ignoring
-            # cancellation, because cancellation is only honoured between
-            # steps and this happens before the step body runs.
-            raise TransportError(f"{self._address} is not reachable on port {self._port}", target=self._address)
+        # No separate reachability probe before the handshake. A Fire TV (AFTS)
+        # whose ADB daemon serves one connection at a time was still tearing
+        # the probe down when the handshake arrived, and hung up on it -- two
+        # connects in three failed with the probe, three in three without.
+        # Whether the port was listening is read off the handshake's own
+        # socket instead, which opens with the probe's short timeout so a host
+        # with nothing listening still fails in seconds rather than holding a
+        # queued operation RUNNING for the transport timeout.
 
         # Set by adb_shell at the one moment the device can show a key prompt:
         # it has refused our signature and is being sent the public key. A
@@ -133,9 +133,10 @@ class AdbTransport:
             nonlocal prompted
             prompted = True
 
+        handshake: _Handshake | None = None
         try:
             device = AdbDeviceTcp(self._address, self._port, default_transport_timeout_s=self._shell_timeout_s)
-            _fail_fast_on_close(device, self._address)
+            handshake = _instrument(device, self._address)
             # The opening exchange is a few small packets and gets the short
             # timeout; only the wait at the prompt gets `auth_timeout_s`.
             # `read_timeout_s` is raised with it because adb_shell also gives up
@@ -149,8 +150,11 @@ class AdbTransport:
                 auth_callback=_prompting,
             )
         except Exception as exc:
-            if not was_listening:
-                raise TransportError(f"ADB connect failed for {self._address}: {exc}", target=self._address) from exc
+            # A device object without adb_shell's internals (a test double)
+            # cannot report whether its socket opened, so it is asked directly.
+            listening = handshake.opened if handshake is not None else self.is_online(timeout_s=_REACH_TIMEOUT_S)
+            if not listening:
+                raise TransportError(f"{self._address} is not reachable on port {self._port}", target=self._address) from exc
             raise _handshake_error(self._address, exc, prompted=prompted, timeout_s=self._auth_timeout_s if prompted else _AUTH_TIMEOUT_S) from exc
         self._device = device
 
@@ -466,8 +470,22 @@ def _file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _fail_fast_on_close(device: Any, address: str) -> None:
-    """Make a closed socket fail the read at once instead of spinning out the timeout.
+class _Handshake:
+    """What `_instrument` learned about one connection attempt."""
+
+    def __init__(self) -> None:
+        self.opened = False
+
+
+def _instrument(device: Any, address: str) -> _Handshake | None:
+    """Watch the handshake's own socket: whether it opened, and a closed socket failing at once.
+
+    Whether it opened stands in for a separate reachability probe, which a
+    one-connection-at-a-time daemon hung up the handshake over. The TCP open
+    is capped at `_REACH_TIMEOUT_S`; adb_shell uses that timeout only to
+    establish the socket, then reads with its own per-call timeouts.
+
+    The rest makes a closed socket fail the read at once instead of spinning out the timeout.
 
     adb_shell treats an empty `recv` as "no data yet" and keeps reading until
     `read_timeout_s` expires. On Linux a device that closes the connection
@@ -483,8 +501,14 @@ def _fail_fast_on_close(device: Any, address: str) -> None:
     """
     transport: Any = getattr(getattr(device, "_io_manager", None), "_transport", None)
     read = getattr(transport, "bulk_read", None)
-    if transport is None or read is None:
-        return
+    open_socket = getattr(transport, "connect", None)
+    if transport is None or read is None or open_socket is None:
+        return None
+    state = _Handshake()
+
+    def connect(transport_timeout_s: float | None) -> None:
+        open_socket(_REACH_TIMEOUT_S)
+        state.opened = True
 
     def bulk_read(numbytes: int, transport_timeout_s: float | None) -> bytes:
         data: bytes = read(numbytes, transport_timeout_s)
@@ -492,7 +516,17 @@ def _fail_fast_on_close(device: Any, address: str) -> None:
             raise ConnectionResetError(f"{address} closed the connection")
         return data
 
+    transport.connect = connect
     transport.bulk_read = bulk_read
+    return state
+
+
+_SESSION_HELD = (
+    "Most likely another ADB client already holds its only session -- a Fire TV serves one at a time, and Home Assistant's "
+    "Android TV (ADB) integration held it here. Disable that client's connection to this device, then retry. If nothing else "
+    "connects to it, turn ADB debugging off and on in its Developer Options, or restart it"
+)
+"""What a device that hangs up before asking for a key most often means, from the case that was diagnosed on hardware."""
 
 
 def _handshake_error(address: str, exc: BaseException, *, prompted: bool, timeout_s: float) -> TransportError:
@@ -514,7 +548,7 @@ def _handshake_error(address: str, exc: BaseException, *, prompted: bool, timeou
     if _is_timeout(exc):
         return DeviceHandshakeTimeoutError(address, timeout_s, str(exc), prompted=False)
     if isinstance(exc, (ConnectionError, OSError)):
-        return DeviceClosedHandshakeError(address, str(exc))
+        return DeviceClosedHandshakeError(address, str(exc), likely_cause=_SESSION_HELD)
     return DeviceUnauthorizedError(address, str(exc))
 
 
