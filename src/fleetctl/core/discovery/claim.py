@@ -30,12 +30,14 @@ class Claim:
         `device` (Device | None): The device it turned out to be, or None if nothing claimed it.  <br>
         `pack_id` (str): Which pack claimed it, empty when unclaimed.  <br>
         `unauthorized` (bool): Whether a transport reached the host but was refused. Actionable — the device needs to approve this key.  <br>
+        `detail` (str): Why it was refused, in the transport's words. A refused key, an unanswered prompt and a device that hangs up before asking are all `unauthorized`, and each needs something different done about it.  <br>
     """
 
     host: Host
     device: Device | None = None
     pack_id: str = ""
     unauthorized: bool = False
+    detail: str = ""
 
     @property
     def claimed(self) -> bool:
@@ -82,13 +84,18 @@ def claim_host(host: Host, packs: Sequence[DevicePack], connect: Connector) -> C
         `Claim`: The device if something claimed it, otherwise an unclaimed result. Never raises: a host that cannot be reached is a normal outcome of sweeping a network.  <br>
     """
     unauthorized = False
+    detail = ""
     for pack_platform, platform_packs in _by_platform(packs).items():
         transport: Transport | None = None
         try:
             transport = connect(host.address, pack_platform)
         except DeviceUnauthorizedError as exc:
-            LOGGER.info("%s refused this key: %s", host.address, exc)
+            # WARNING, not info: the reason is the only thing that tells a
+            # refused key from a device that never showed a prompt, and Home
+            # Assistant keeps nothing below WARNING for this integration.
+            LOGGER.warning("%s refused this key: %s", host.address, exc)
             unauthorized = True
+            detail = str(exc)
             continue
         except TransportError as exc:
             LOGGER.debug("No %s transport to %s: %s", pack_platform, host.address, exc)
@@ -113,7 +120,7 @@ def claim_host(host: Host, packs: Sequence[DevicePack], connect: Connector) -> C
     if unauthorized:
         # Recorded rather than dropped: the user needs to see that something
         # is there and what to do about it.
-        return Claim(host=host, device=_unauthorized_device(host), unauthorized=True)
+        return Claim(host=host, device=_unauthorized_device(host), unauthorized=True, detail=detail)
     return Claim(host=host)
 
 

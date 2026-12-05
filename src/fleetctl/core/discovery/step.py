@@ -93,11 +93,11 @@ def authorize(context: DiscoveryStepContext) -> StepResult:
         recorded = context.scanner.inventory.get_by_address(address)
         label = f"{recorded.id} ({recorded.type})" if recorded is not None else "a new device"
         return StepResult(summary=f"{address} authorized: recorded as {label}", facts=outcome.facts())
-    if outcome.unauthorized:
-        raise FleetError(
-            f"{address} did not approve this key within {APPROVAL_WINDOW_S:.0f}s. "
-            "Accept the debugging prompt on its screen, choosing to always allow this computer, then try again."
-        )
+    refused = [claim for claim in outcome.claims if claim.unauthorized]
+    if refused:
+        # The transport's own words, not a guess: "did not approve" was once
+        # reported here for a device that hung up before it could prompt.
+        raise FleetError(refused[0].detail or f"{address} refused this key")
     raise FleetError(f"{address} did not answer on any installed pack's transport, or answered as nothing a pack recognizes")
 
 
