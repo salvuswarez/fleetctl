@@ -139,9 +139,10 @@ class Scanner:
         **RAISES:**
             `FleetError`: If no device packs are installed.  <br>
         """
-        host = Host(address=address, mac=mac)
-        patient = replace(self, sweep=lambda _subnet: [host], connect=self.approval_connect or self.connect)
-        return patient.run(f"{address}/32", log=log)
+        if not self.packs:
+            raise FleetError("No device packs are installed, so nothing can be identified.")
+        patient = replace(self, connect=self.approval_connect or self.connect)
+        return patient._identify_and_record(f"{address}/32", [Host(address=address, mac=mac)], dry_run=False, note=log or (lambda message: None))
 
     def run(self, subnet: str, *, dry_run: bool = False, log: Callable[[str], None] | None = None) -> ScanOutcome:
         """Sweep `subnet`, identify what answered, and record it.
@@ -166,7 +167,10 @@ class Scanner:
         note = log or (lambda message: None)
         hosts = self.sweep(subnet)
         note(f"{len(hosts)} host(s) responded on {subnet}")
+        return self._identify_and_record(subnet, hosts, dry_run=dry_run, note=note)
 
+    def _identify_and_record(self, subnet: str, hosts: list[Host], *, dry_run: bool, note: Callable[[str], None]) -> ScanOutcome:
+        """Claim `hosts` and merge what was recognized into the inventory; the half of a scan after the sweep."""
         claims = tuple(claim_hosts(hosts, self.packs, self.connect))
         outcome = ScanOutcome(subnet=subnet, claims=claims)
         for claim in outcome.identified:

@@ -59,22 +59,54 @@ class DeviceHandshakeTimeoutError(DeviceUnauthorizedError):
     was answering pings in 300-600ms. Still a `DeviceUnauthorizedError`, so
     discovery goes on flagging a new device that is waiting at its prompt.
 
+    When the transport can tell which stage ran out — before the device asked
+    for a key, or while its prompt was up — `prompted` says so and the message
+    names the one cause instead of offering both.
+
     **PARAMETERS:**
         `target` (str): Address or id of the device involved.  <br>
-        `timeout_s` (float): How long the handshake was given.  <br>
+        `timeout_s` (float): How long the stage that ran out was given.  <br>
+        `detail` (str): What the underlying transport reported.  <br>
+        `prompted` (bool | None): ``True`` if the device had been sent the key and could show its prompt, ``False`` if it never got that far, ``None`` if unknown. Defaults to ``None``.  <br>
+    """
+
+    def __init__(self, target: str, timeout_s: float, detail: str = "", *, prompted: bool | None = None) -> None:
+        if prompted is True:
+            cause = f"it was sent this key, but its prompt was not accepted within {timeout_s:g}s"
+        elif prompted is False:
+            cause = f"it did not answer the opening exchange within {timeout_s:g}s, before any key prompt; the network is likely too slow (check its ping)"
+        else:
+            cause = f"timed out after {timeout_s:g}s: either it is showing a key prompt nobody has accepted, or the network is too slow (check its ping)"
+        # Skips DeviceUnauthorizedError's message, which is the misleading one.
+        TransportError.__init__(self, f"{target} answered but the auth handshake failed: {cause}" + (f" ({detail})" if detail else ""), target=target)
+        self.detail = detail
+        self.timeout_s = timeout_s
+        self.prompted = prompted
+
+
+class DeviceClosedHandshakeError(DeviceUnauthorizedError):
+    """The device accepted the connection, then closed it before asking for a key.
+
+    A device in this state never shows a key prompt, whoever connects: its
+    debugging service is listening but not serving. A Fire TV did exactly
+    this — the official `adb` client got "failed to connect" and "offline"
+    from it too — while being recorded as having refused this key and then as
+    a prompt nobody accepted. Still a `DeviceUnauthorizedError`, so discovery
+    goes on recording a host that answered and needs a person's attention.
+
+    **PARAMETERS:**
+        `target` (str): Address or id of the device involved.  <br>
         `detail` (str): What the underlying transport reported.  <br>
     """
 
-    def __init__(self, target: str, timeout_s: float, detail: str = "") -> None:
-        # Skips DeviceUnauthorizedError's message, which is the misleading one.
+    def __init__(self, target: str, detail: str = "") -> None:
         TransportError.__init__(
             self,
-            f"{target} answered but the auth handshake timed out after {timeout_s:g}s: either it is showing a key prompt "
-            f"nobody has accepted, or the network is too slow (check its ping)" + (f" ({detail})" if detail else ""),
+            f"{target} accepted the connection and closed it before asking for a key, so no prompt can appear: its debugging "
+            f"service is not serving connections. Turn debugging off and on again on the device, or restart it" + (f" ({detail})" if detail else ""),
             target=target,
         )
         self.detail = detail
-        self.timeout_s = timeout_s
 
 
 class UnsupportedCapabilityError(TransportError):

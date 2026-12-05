@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import CommandFailedError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
+from fleetctl.core.errors import CommandFailedError, DeviceClosedHandshakeError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
 from fleetctl.packs.android.keys import AdbKeyStore
 
 LOGGER = logging.getLogger(__name__)
@@ -123,26 +123,35 @@ class AdbTransport:
             # steps and this happens before the step body runs.
             raise TransportError(f"{self._address} is not reachable on port {self._port}", target=self._address)
 
+        # Set by adb_shell at the one moment the device can show a key prompt:
+        # it has refused our signature and is being sent the public key. A
+        # failure before that is not about the key at all, and a failure after
+        # it is the prompt going unanswered.
+        prompted = False
+
+        def _prompting(_manager: Any) -> None:
+            nonlocal prompted
+            prompted = True
+
         try:
             device = AdbDeviceTcp(self._address, self._port, default_transport_timeout_s=self._shell_timeout_s)
-            # Both timeouts. `auth_timeout_s` bounds each socket read while the
-            # prompt is on screen, but adb_shell also gives up once
-            # `read_timeout_s` (10s by default) has passed between unexpected
-            # packets — so a longer window has to raise both or it is not one.
+            _fail_fast_on_close(device, self._address)
+            # The opening exchange is a few small packets and gets the short
+            # timeout; only the wait at the prompt gets `auth_timeout_s`.
+            # `read_timeout_s` is raised with it because adb_shell also gives up
+            # once it has passed between unexpected packets, so a longer window
+            # has to raise both or it is not one.
             device.connect(
                 rsa_keys=[self._keys.signer(target=self._address)],
+                transport_timeout_s=_AUTH_TIMEOUT_S,
                 auth_timeout_s=self._auth_timeout_s,
                 read_timeout_s=max(self._auth_timeout_s, _AUTH_TIMEOUT_S),
+                auth_callback=_prompting,
             )
         except Exception as exc:
-            # The port answering while the handshake fails means the device is
-            # there and said no — a different problem from an empty address,
-            # and the only one the user can act on.
-            if was_listening and _is_timeout(exc):
-                raise DeviceHandshakeTimeoutError(self._address, self._auth_timeout_s, str(exc)) from exc
-            if was_listening:
-                raise DeviceUnauthorizedError(self._address, str(exc)) from exc
-            raise TransportError(f"ADB connect failed for {self._address}: {exc}", target=self._address) from exc
+            if not was_listening:
+                raise TransportError(f"ADB connect failed for {self._address}: {exc}", target=self._address) from exc
+            raise _handshake_error(self._address, exc, prompted=prompted, timeout_s=self._auth_timeout_s if prompted else _AUTH_TIMEOUT_S) from exc
         self._device = device
 
     def close(self) -> None:
@@ -455,6 +464,58 @@ def _file_md5(path: Path) -> str:
         while chunk := handle.read(_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _fail_fast_on_close(device: Any, address: str) -> None:
+    """Make a closed socket fail the read at once instead of spinning out the timeout.
+
+    adb_shell treats an empty `recv` as "no data yet" and keeps reading until
+    `read_timeout_s` expires. On Linux a device that closes the connection
+    produces exactly that: endless empty reads. A Fire TV whose ADB daemon
+    accepted TCP and closed it straight after the opening packet was reported,
+    from Home Assistant, as a handshake timeout and then as a key prompt
+    nobody accepted, when no prompt had ever been shown. On Windows the same
+    close surfaces immediately as a connection abort. An empty read from a
+    socket `select` called readable is end-of-stream, and is now said so.
+
+    Reaches into adb_shell's private transport (pinned below 0.5); a device
+    object without one, such as a test double, is left alone.
+    """
+    transport: Any = getattr(getattr(device, "_io_manager", None), "_transport", None)
+    read = getattr(transport, "bulk_read", None)
+    if transport is None or read is None:
+        return
+
+    def bulk_read(numbytes: int, transport_timeout_s: float | None) -> bytes:
+        data: bytes = read(numbytes, transport_timeout_s)
+        if numbytes and not data:
+            raise ConnectionResetError(f"{address} closed the connection")
+        return data
+
+    transport.bulk_read = bulk_read
+
+
+def _handshake_error(address: str, exc: BaseException, *, prompted: bool, timeout_s: float) -> TransportError:
+    """Classify a handshake that failed against a port that was listening.
+
+    **PARAMETERS:**
+        `address` (str): The device.  <br>
+        `exc` (BaseException): What adb_shell raised.  <br>
+        `prompted` (bool): Whether the handshake reached the point where the device can show its key prompt.  <br>
+        `timeout_s` (float): The timeout in force at the stage that failed.  <br>
+
+    **RETURNS:**
+        `TransportError`: Every outcome is a `DeviceUnauthorizedError`, so discovery still records the host as something that answered and needs attention — but the message says which stage failed, because each sends the reader somewhere different.  <br>
+    """
+    if prompted:
+        if _is_timeout(exc):
+            return DeviceHandshakeTimeoutError(address, timeout_s, str(exc), prompted=True)
+        return DeviceUnauthorizedError(address, str(exc))
+    if _is_timeout(exc):
+        return DeviceHandshakeTimeoutError(address, timeout_s, str(exc), prompted=False)
+    if isinstance(exc, (ConnectionError, OSError)):
+        return DeviceClosedHandshakeError(address, str(exc))
+    return DeviceUnauthorizedError(address, str(exc))
 
 
 def _is_timeout(exc: BaseException) -> bool:
