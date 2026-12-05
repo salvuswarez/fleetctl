@@ -22,7 +22,7 @@ from fleetctl.packs.android.devicestate import AndroidDeviceStateManager, Device
 from fleetctl.packs.android.keys import AdbKeyStore
 from fleetctl.packs.android.quirks import AndroidQuirks
 from fleetctl.packs.android.state import AndroidStateManager
-from fleetctl.packs.android.transport import AdbTransport
+from fleetctl.packs.android.transport import ADB_PORT, AdbTransport
 
 LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +85,8 @@ class FireTvPack:
     platform = PLATFORM
     capabilities = CAPABILITIES
     probe_priority = 10
+    # Where a scan knocks when a host ignores ping.
+    discovery_ports: tuple[int, ...] = (ADB_PORT,)
     app_profiles: Mapping[str, str] = {}
 
     def __init__(self, data: Mapping[str, Any] | None = None) -> None:

@@ -16,7 +16,7 @@ from fleetctl.core.transport.base import CommandRunner
 from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec
 from fleetctl.packs.posix import actions
 from fleetctl.packs.posix.quirks import PosixQuirks
-from fleetctl.packs.posix.transport import SshSettings, SshTransport
+from fleetctl.packs.posix.transport import SSH_PORT, SshSettings, SshTransport
 
 LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +76,8 @@ class LinuxHostPack:
     # does not answer, but a vendor-specific Linux pack must get first refusal
     # on the hosts it knows.
     probe_priority = 50
+    # Where a scan knocks when a host ignores ping.
+    discovery_ports: tuple[int, ...] = (SSH_PORT,)
     app_profiles: Mapping[str, str] = {}
 
     def __init__(self, data: Mapping[str, Any] | None = None) -> None:

@@ -15,6 +15,7 @@ from fleetctl.cli.bootstrap import Container, build_container
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.config.layering import for_device
 from fleetctl.core.discovery.scan import APPROVAL_WINDOW_S, Scanner, ScanOutcome
+from fleetctl.core.discovery.sweep import Sweeper
 from fleetctl.core.errors import FleetError
 from fleetctl.core.inventory.device import Device
 from fleetctl.core.observability.audit import AuditEvent, AuditKind, Outcome, verify_chain
@@ -548,9 +549,14 @@ def _task_runner(container: Container) -> Any:
 
 def _scanner(container: Container) -> Scanner:
     """RETURNS: Scanner: A scanner wired to this container's packs and inventory."""
+    packs = container.registry.device_packs()
+    # A pack that declares no discovery ports still gets ping; one that does
+    # gets its devices found even when they ignore ICMP.
+    ports = tuple(sorted({port for pack in packs for port in getattr(pack, "discovery_ports", ())}))
     return Scanner(
-        packs=container.registry.device_packs(),
+        packs=packs,
         connect=container.connector(),
+        sweep=Sweeper(ports=ports).sweep,
         inventory=container.inventory,
         approval_connect=container.connector(auth_timeout_s=APPROVAL_WINDOW_S),
     )
