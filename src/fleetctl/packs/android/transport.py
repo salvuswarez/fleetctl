@@ -64,6 +64,7 @@ class AdbTransport:
         `use_netcat` (bool): Stream uploads through an on-device listener rather than the ADB push protocol. Defaults to ``True``; set from a pack's quirks.  <br>
         `shell_timeout_s` (float): Default per-command timeout.  <br>
         `transfer_timeout_s` (float): Default timeout for transfers, which must cover a whole archive rather than one round-trip.  <br>
+        `auth_timeout_s` (float | None): How long the key handshake may wait, which is also how long someone has to accept the device's key prompt. ``None`` keeps the 10s default: routine connections should fail fast, and only a deliberate re-authorization should hold the line open long enough to walk to the screen.  <br>
     """
 
     def __init__(
@@ -75,6 +76,7 @@ class AdbTransport:
         use_netcat: bool = True,
         shell_timeout_s: float = _SHELL_TIMEOUT_S,
         transfer_timeout_s: float = _TRANSFER_TIMEOUT_S,
+        auth_timeout_s: float | None = None,
     ) -> None:
         self._address = address
         self._keys = keys
@@ -82,6 +84,7 @@ class AdbTransport:
         self._use_netcat = use_netcat
         self._shell_timeout_s = shell_timeout_s
         self._transfer_timeout_s = transfer_timeout_s
+        self._auth_timeout_s = _AUTH_TIMEOUT_S if auth_timeout_s is None else auth_timeout_s
         self._device: Any = None
 
     @property
@@ -122,13 +125,21 @@ class AdbTransport:
 
         try:
             device = AdbDeviceTcp(self._address, self._port, default_transport_timeout_s=self._shell_timeout_s)
-            device.connect(rsa_keys=[self._keys.signer(target=self._address)], auth_timeout_s=_AUTH_TIMEOUT_S)
+            # Both timeouts. `auth_timeout_s` bounds each socket read while the
+            # prompt is on screen, but adb_shell also gives up once
+            # `read_timeout_s` (10s by default) has passed between unexpected
+            # packets — so a longer window has to raise both or it is not one.
+            device.connect(
+                rsa_keys=[self._keys.signer(target=self._address)],
+                auth_timeout_s=self._auth_timeout_s,
+                read_timeout_s=max(self._auth_timeout_s, _AUTH_TIMEOUT_S),
+            )
         except Exception as exc:
             # The port answering while the handshake fails means the device is
             # there and said no — a different problem from an empty address,
             # and the only one the user can act on.
             if was_listening and _is_timeout(exc):
-                raise DeviceHandshakeTimeoutError(self._address, _AUTH_TIMEOUT_S, str(exc)) from exc
+                raise DeviceHandshakeTimeoutError(self._address, self._auth_timeout_s, str(exc)) from exc
             if was_listening:
                 raise DeviceUnauthorizedError(self._address, str(exc)) from exc
             raise TransportError(f"ADB connect failed for {self._address}: {exc}", target=self._address) from exc

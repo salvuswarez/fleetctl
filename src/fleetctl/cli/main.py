@@ -14,7 +14,7 @@ from fleetctl._version import get_version
 from fleetctl.cli.bootstrap import Container, build_container
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.config.layering import for_device
-from fleetctl.core.discovery.scan import Scanner, ScanOutcome
+from fleetctl.core.discovery.scan import APPROVAL_WINDOW_S, Scanner, ScanOutcome
 from fleetctl.core.errors import FleetError
 from fleetctl.core.inventory.device import Device
 from fleetctl.core.observability.audit import AuditEvent, AuditKind, Outcome, verify_chain
@@ -548,7 +548,12 @@ def _task_runner(container: Container) -> Any:
 
 def _scanner(container: Container) -> Scanner:
     """RETURNS: Scanner: A scanner wired to this container's packs and inventory."""
-    return Scanner(packs=container.registry.device_packs(), connect=container.connector(), inventory=container.inventory)
+    return Scanner(
+        packs=container.registry.device_packs(),
+        connect=container.connector(),
+        inventory=container.inventory,
+        approval_connect=container.connector(auth_timeout_s=APPROVAL_WINDOW_S),
+    )
 
 
 @main.command(name="scan")

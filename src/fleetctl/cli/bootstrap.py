@@ -142,13 +142,18 @@ class Container:
                 settings.update(override)
         return settings
 
-    def connector(self) -> Callable[[str, str], Transport]:
+    def connector(self, *, auth_timeout_s: float | None = None) -> Callable[[str, str], Transport]:
         """Build the callback discovery uses to reach a candidate host.
+
+        **PARAMETERS:**
+            `auth_timeout_s` (float | None): How long a handshake may wait for the device to approve this key. ``None`` leaves each transport's own short default — right for a sweep, which must not stall on every stranger; a re-authorization passes a window long enough for someone to reach the screen. Defaults to ``None``.  <br>
 
         **RETURNS:**
             `Callable[[str, str], Transport]`: Takes an address and a platform; raises `TransportError` if no transport can be opened.  <br>
         """
         settings = self.transport_settings()
+        if auth_timeout_s is not None:
+            settings["auth_timeout_s"] = auth_timeout_s
 
         def _connect(address: str, pack_platform: str) -> Transport:
             for pack in self.registry.device_packs():
