@@ -1,0 +1,18 @@
+# The toolset installed on an Android box that ships without toybox.
+#
+# Android 5 (Fire OS 5.1.1 on an AFTS, checked 2026-12-05) has none of `nc`,
+# `tar`, `md5sum`, `stat -c` or `wc`, which every transfer and unpack here
+# depends on. busybox's own static ARMv7 build provides all of them; it was run
+# on that box and an archive upload, unpack and verify went through it.
+#
+# Pinned by digest, never by URL alone: `sha256` is checked on download, and
+# `md5` is what the box itself can compute (its toolbox has `md5`) to confirm
+# the copy installed there is this binary.
+url: https://busybox.net/downloads/binaries/1.31.0-defconfig-multiarch-musl/busybox-armv7l
+sha256: cd04052b8b6885f75f50b2a280bfcbf849d8710c8e61d369c533acf307eda064
+md5: 10ac2a1c34b0b02f2d0ce7a4420ade5c
+
+# Applet links are created beside the binary and this directory is put first on
+# PATH, so callers keep writing plain `tar` and `wc`. /data/local/tmp is the one
+# adb-writable path that allows executing a file on every Android version.
+remote_dir: /data/local/tmp/fleetctl-bin
