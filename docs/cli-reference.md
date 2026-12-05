@@ -46,6 +46,8 @@ fleetctl scan 192.168.1.0/24 --dry-run
 
 Also available as the `fleet.scan` step (`fleetctl run fleet.scan --set subnet=192.168.1.0/24`) and the shipped `fleet-scan` workflow — the step form is what a workflow, MCP, or a future integration would use; the top-level command is the same operation with richer terminal output (per-host detail, "N hosts refused this key" summary).
 
+**How hosts are found:** every address is pinged, and any that ignores ping is then tried on the TCP ports the installed packs use (5555 for the ADB packs, 22 for the SSH ones), so a device that drops ICMP — some Fire TVs and the Shield do — is still found and probed.
+
 **A device the scan recorded as `unauthorized`** is re-asked with the `fleet.authorize` step (`fleetctl run fleet.authorize --set address=192.168.1.50`). It skips the ping sweep — a device can listen for ADB while ignoring ICMP, and a scan never reaches it again to put the key prompt back up — and holds the handshake open for 60s instead of a sweep's 10s, so someone can get to the screen and accept the prompt. On success the record is rewritten as the device it turns out to be; if the prompt was not accepted in time the step fails and the record stays `unauthorized`.
 
 <br/>
