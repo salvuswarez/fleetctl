@@ -36,6 +36,10 @@ Fixing `exec` to append `; echo __EXIT__$?` and parse it would remove the root c
 | Handshake is expensive | Hold **one connection per operation**, not per command. The predecessor paid ~35 handshakes for a 35-command maintenance run before this was fixed. |
 | RSA signer load is expensive | Cache it once per process, not per connection |
 | Device must already be authorized | An unauthorized device hangs at auth until timeout rather than erroring cleanly |
+| The prompt can only appear at one point | `adb_shell` calls `auth_callback` exactly when it sends the public key (after the signature is refused). `AdbTransport.connect` records that; a failure **before** it is never a key problem, so do not tell anyone to accept a prompt. `fleet.authorize` holds that stage open for 60s. |
+| A daemon can listen and refuse to serve | A Fire TV accepted TCP on 5555 and closed it straight after the opening `CNXN`, for every client — official `adb` showed "failed to connect" / `offline`. No prompt is possible; the fix is on the device (toggle ADB debugging, or restart). Reported as `DeviceClosedHandshakeError`. |
+| A closed socket spins on Linux | `adb_shell` reads an empty `recv` as "no data yet" and loops until `read_timeout_s`. From Home Assistant a device that hung up looked like a 60s handshake timeout; Windows surfaces the same close at once as WinError 10053/10054. `_fail_fast_on_close` turns end-of-stream into `ConnectionResetError`. |
+| Ping says nothing about ADB | A device can ignore ICMP while 5555 answers, and `fleet.scan`'s sweep is ping-only, so it never reaches such a device. `fleet.authorize` goes to the address directly. |
 | Key identity matters | The CLI and the HA integration hold **separate** key pairs. Authorizing one does not authorize the other. |
 
 Timeouts do **not** inherit from the connection. `adb_shell`'s `shell()`, `pull()` **and `push()`** each take their own `transport_timeout_s`/`read_timeout_s` and fall back to a 10s library default if unset — far too short for a `tar` over a large directory or a multi-hundred-MB transfer.
