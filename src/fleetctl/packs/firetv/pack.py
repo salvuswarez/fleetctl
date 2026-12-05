@@ -137,13 +137,13 @@ class FireTvPack:
 
         **PARAMETERS:**
             `device` (Device): The target.  <br>
-            `settings` (Mapping[str, Any]): Must carry `key_dir`, the directory holding ADB key material.  <br>
+            `settings` (Mapping[str, Any]): Must carry `key_dir`, the directory holding ADB key material. May carry `auth_timeout_s`, how long to hold the handshake open for someone to accept the key prompt.  <br>
 
         **RETURNS:**
             `AdbTransport`: A connected transport. The caller closes it.  <br>
         """
         keys = AdbKeyStore(Path(str(settings["key_dir"])), settings.get("audit"))
-        transport = AdbTransport(device.address, keys, use_netcat=self.quirks.push_via_netcat)
+        transport = AdbTransport(device.address, keys, use_netcat=self.quirks.push_via_netcat, auth_timeout_s=settings.get("auth_timeout_s"))
         transport.connect()
         return transport
 

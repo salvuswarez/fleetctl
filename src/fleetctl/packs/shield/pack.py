@@ -139,7 +139,7 @@ class ShieldPack:
     def transport_for(self, device: Device, settings: Mapping[str, Any]) -> AdbTransport:
         """RETURNS: AdbTransport: A connected transport, using this pack's own quirks."""
         keys = AdbKeyStore(Path(str(settings["key_dir"])), settings.get("audit"))
-        transport = AdbTransport(device.address, keys, use_netcat=self.quirks.push_via_netcat)
+        transport = AdbTransport(device.address, keys, use_netcat=self.quirks.push_via_netcat, auth_timeout_s=settings.get("auth_timeout_s"))
         transport.connect()
         return transport
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from fleetctl.core.discovery.claim import Claim, claim_hosts
@@ -19,6 +19,15 @@ LOGGER = logging.getLogger(__name__)
 
 Connector = Callable[[str, str], Transport]
 Sweep = Callable[[str], list[Host]]
+
+APPROVAL_WINDOW_S = 60.0
+"""How long a re-authorization holds the handshake open for someone to accept the key prompt.
+
+A sweep gives each host seconds, because most hosts are strangers and the
+scan must not stall on them. That is too short to walk from wherever the
+button was pressed to the screen showing the prompt, which is how a device
+stayed `unauthorized` after a scan that did put the prompt up.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,12 +111,37 @@ class Scanner:
         `connect` (Connector): Opens a transport for an address and platform.  <br>
         `inventory` (DeviceStore): Where recognized devices are recorded.  <br>
         `sweep` (Sweep): How to find hosts. Defaults to an ICMP sweep.  <br>
+        `approval_connect` (Connector | None): Opens a transport that waits `APPROVAL_WINDOW_S` for the device to approve this key, for `authorize`. Defaults to ``None``, which falls back to `connect`.  <br>
     """
 
     packs: Sequence[DevicePack]
     connect: Connector
     inventory: DeviceStore
     sweep: Sweep = field(default_factory=lambda: Sweeper().sweep)
+    approval_connect: Connector | None = None
+
+    def authorize(self, address: str, *, mac: str = "", log: Callable[[str], None] | None = None) -> ScanOutcome:
+        """Re-probe one address, holding the handshake open for its key prompt, and record the result.
+
+        A scan of one host, minus the sweep. The sweep is skipped on purpose:
+        it is an ICMP ping, and a device can listen on its management port
+        while ignoring pings, so a device that refused the key once could
+        never be found again to be asked a second time.
+
+        **PARAMETERS:**
+            `address` (str): The host to ask.  <br>
+            `mac` (str): Its MAC, when already known, so the result matches the stored record by interface rather than by lease. Defaults to ``""``.  <br>
+            `log` (Callable[[str], None] | None): Progress sink. Defaults to ``None``.  <br>
+
+        **RETURNS:**
+            `ScanOutcome`: As for `run`, over a single host. `unauthorized` still lists the address if the prompt was not accepted in time.  <br>
+
+        **RAISES:**
+            `FleetError`: If no device packs are installed.  <br>
+        """
+        host = Host(address=address, mac=mac)
+        patient = replace(self, sweep=lambda _subnet: [host], connect=self.approval_connect or self.connect)
+        return patient.run(f"{address}/32", log=log)
 
     def run(self, subnet: str, *, dry_run: bool = False, log: Callable[[str], None] | None = None) -> ScanOutcome:
         """Sweep `subnet`, identify what answered, and record it.
