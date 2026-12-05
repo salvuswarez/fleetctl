@@ -74,6 +74,26 @@ Three constraints, all found the hard way:
 
 Do not probe the port before connecting: `nc -l` accepts exactly one connection, so a probe consumes the listener the transfer needs.
 
+**None of this works on a Fire OS 5.1.1 `AFTS`.** Checked on hardware 2026-12-05: it has no `toybox`,
+`busybox`, `nc`, `tar` or `md5sum` — only `gzip` and `md5` — and it serves one ADB session at a time,
+so the listener's own connection is closed on sight. A deploy fails at the upload, before anything on
+the device is touched. The predecessor deployed to such a box only before 2026-08-01, when it synced
+the profile file by file with `push()` and `md5sum` diffs; the switch to one archive over netcat is
+what left it behind.
+
+**What reaches it now** (`packs/android/legacy.py`, `data/legacy_tools.yml`, verified on that AFTS):
+
+- On connect the transport asks `[ -x /system/bin/toybox ]`. Without it, a pinned static busybox
+  (sha256-checked download, md5-checked on the box) is pushed with native `push()` — fine at 1.1MB —
+  into `/data/local/tmp/fleetctl-bin`, `--install -s` links its applets there, and every command runs
+  with that directory first on `PATH`. The binary's filename must start with `busybox`, or it reads
+  its own name as an applet and answers "applet not found".
+- The `nc` listener runs as a second stream on the **same** connection (ADB multiplexes), with
+  `< /dev/null`: busybox `nc` never exits while its stdin is the shell's. 64MB at 8MB/s, md5 intact.
+- **Send no command while that listener runs.** adb_shell holds a connection-wide lock while a
+  stream waits for output, and `nc` prints none, so a size poll mid-transfer deadlocked forever.
+  Half-close, wait for `nc` to exit, then check the digest.
+
 ## Archives: never `tar czf`
 
 toybox's `tar -z` on Fire OS **silently produces a truncated gzip stream**. `tar` reports exit code 0, and the archive is byte-identical on re-pull, so the corruption is baked in at creation — it is not a transfer problem.

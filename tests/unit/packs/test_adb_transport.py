@@ -21,6 +21,7 @@ from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import CommandFailedError, TransportError
 from fleetctl.core.transport.base import Transport
 from fleetctl.packs.android.keys import AdbKeyStore
+from fleetctl.packs.android.legacy import LegacyTools
 from fleetctl.packs.android.transport import AdbTransport
 
 
@@ -660,9 +661,11 @@ class _FakeStream:
 
 class _FakeListener:
     commands: list[str] = []
+    shared: list[object] = []
 
-    def __init__(self, address: str, keys: object, port: int, command: str) -> None:
+    def __init__(self, address: str, keys: object, port: int, command: str, *, share: object = None) -> None:
         _FakeListener.commands.append(command)
+        _FakeListener.shared.append(share)
 
     def start(self) -> None:
         pass
@@ -675,6 +678,7 @@ def _netcat(monkeypatch: pytest.MonkeyPatch, transport: AdbTransport, streams: l
     import fleetctl.packs.android.transport as module
 
     _FakeListener.commands = []
+    _FakeListener.shared = []
     monkeypatch.setattr(module, "_NetcatListener", _FakeListener)
     monkeypatch.setattr(transport, "_connect_to_listener", lambda: streams.pop(0))
 
@@ -735,3 +739,162 @@ def test_a_netcat_stream_that_resets_reconnects_and_streams_again(tmp_path: Path
     assert written == 10
     assert (tmp_path / "c.tar.gz").read_bytes() == b"0123456789"
     assert len(reconnects) == 1
+
+
+# ---------------------------------------------------------------------------
+# A box without toybox (Fire OS 5.1.1 AFTS): the pinned busybox toolset.
+# ---------------------------------------------------------------------------
+
+_BUSYBOX = b"static busybox stand-in"
+_DETECT = "[ -x /system/bin/toybox ] && echo toybox || md5 /data/local/tmp/fleetctl-bin/busybox 2>/dev/null"
+_ON_PATH = "export PATH=/data/local/tmp/fleetctl-bin:$PATH; "
+
+
+def _tools(tmp_path: Path) -> LegacyTools:
+    cache = tmp_path / "tools"
+    cache.mkdir()
+    sha256 = hashlib.sha256(_BUSYBOX).hexdigest()
+    (cache / f"busybox-{sha256[:12]}").write_bytes(_BUSYBOX)
+    return LegacyTools(
+        url="https://example.com/busybox", sha256=sha256, md5=hashlib.md5(_BUSYBOX).hexdigest(), remote_dir="/data/local/tmp/fleetctl-bin", cache_dir=cache
+    )
+
+
+def _legacy(tmp_path: Path, device: _StubDevice) -> AdbTransport:
+    transport = AdbTransport("192.168.1.50", AdbKeyStore(tmp_path / "keys"), use_netcat=True, legacy_tools=_tools(tmp_path))
+    transport._device = device
+    return transport
+
+
+def test_a_box_with_toybox_runs_its_commands_unchanged(tmp_path: Path) -> None:
+    # Arrange
+    device = _StubDevice(responses={_DETECT: "toybox"})
+    transport = _legacy(tmp_path, device)
+
+    # Act
+    assert transport._legacy_tools is not None
+    transport._prepare_toolset(transport._legacy_tools)
+    transport.exec("tar xf /sdcard/a.tar")
+
+    # Assert
+    assert device.pushed == []
+    assert device.commands[-1] == "tar xf /sdcard/a.tar"
+
+
+def test_a_box_without_toybox_gets_busybox_installed_and_on_path(tmp_path: Path) -> None:
+    """Fire OS 5.1.1 has no nc, tar, md5sum or wc: without this a deploy cannot even upload."""
+    # Arrange
+    md5 = hashlib.md5(_BUSYBOX).hexdigest()
+    device = _StubDevice(responses={_DETECT: "", "md5 /data/local/tmp/fleetctl-bin/busybox": f"{md5}  /data/local/tmp/fleetctl-bin/busybox"})
+    transport = _legacy(tmp_path, device)
+    tools = transport._legacy_tools
+    assert tools is not None
+
+    # Act
+    transport._prepare_toolset(tools)
+    transport.exec("tar xf /sdcard/a.tar")
+
+    # Assert
+    assert device.pushed == [(str(tools.cache_dir / f"busybox-{tools.sha256[:12]}"), "/data/local/tmp/fleetctl-bin/busybox")]
+    assert "/data/local/tmp/fleetctl-bin/busybox --install -s /data/local/tmp/fleetctl-bin" in device.commands
+    assert device.commands[-1] == _ON_PATH + "tar xf /sdcard/a.tar"
+
+
+def test_an_installed_busybox_is_reused_rather_than_pushed_again(tmp_path: Path) -> None:
+    # Arrange
+    md5 = hashlib.md5(_BUSYBOX).hexdigest()
+    device = _StubDevice(responses={_DETECT: f"{md5}  /data/local/tmp/fleetctl-bin/busybox"})
+    transport = _legacy(tmp_path, device)
+    assert transport._legacy_tools is not None
+
+    # Act
+    transport._prepare_toolset(transport._legacy_tools)
+    transport.exec("wc -l")
+
+    # Assert
+    assert device.pushed == []
+    assert device.commands[-1] == _ON_PATH + "wc -l"
+
+
+def test_a_busybox_that_lands_corrupt_is_refused(tmp_path: Path) -> None:
+    # Arrange
+    device = _StubDevice(responses={_DETECT: "", "md5 /data/local/tmp/fleetctl-bin/busybox": "0" * 32})
+    transport = _legacy(tmp_path, device)
+    assert transport._legacy_tools is not None
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="did not install intact"):
+        transport._prepare_toolset(transport._legacy_tools)
+
+
+class _FakeSink:
+    """The sender's end of an upload stream."""
+
+    def __init__(self) -> None:
+        self.received = b""
+        self.half_closed = False
+
+    def sendall(self, data: bytes) -> None:
+        self.received += data
+
+    def shutdown(self, how: int) -> None:
+        self.half_closed = True
+
+    def close(self) -> None:
+        pass
+
+
+def test_a_legacy_box_receives_an_upload_on_its_one_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The AFTS serves one ADB session and closed the listener's own connection on sight; busybox nc also never exits while its stdin is the shell's."""
+    # Arrange
+    payload = tmp_path / "build.tar.gz"
+    payload.write_bytes(b"0123456789")
+    md5 = hashlib.md5(_BUSYBOX).hexdigest()
+    device = _StubDevice(
+        responses={
+            _DETECT: f"{md5}  /data/local/tmp/fleetctl-bin/busybox",
+            _ON_PATH + "stat -c %s /sdcard/fleetctl/build.tar.gz": "10",
+            _ON_PATH + "md5sum /sdcard/fleetctl/build.tar.gz": hashlib.md5(b"0123456789").hexdigest(),
+        }
+    )
+    transport = _legacy(tmp_path, device)
+    assert transport._legacy_tools is not None
+    transport._prepare_toolset(transport._legacy_tools)
+    sink = _FakeSink()
+    _netcat(monkeypatch, transport, [])
+    monkeypatch.setattr(transport, "_connect_to_listener", lambda: sink)
+
+    # Act
+    size = transport.put(payload, "/sdcard/fleetctl/build.tar.gz")
+
+    # Assert
+    assert size == 10
+    assert sink.received == b"0123456789"
+    assert _FakeListener.commands == ["nc -l -p 5599 < /dev/null > /sdcard/fleetctl/build.tar.gz"]
+    assert _FakeListener.shared == [transport]
+    assert sink.half_closed
+
+
+def test_a_legacy_upload_sends_no_command_while_its_listener_holds_the_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """adb_shell holds a connection-wide lock while the listener waits on nc; a size poll then hung the AFTS forever."""
+    # Arrange
+    payload = tmp_path / "build.tar.gz"
+    payload.write_bytes(b"0123456789")
+    md5 = hashlib.md5(_BUSYBOX).hexdigest()
+    device = _StubDevice(
+        responses={
+            _DETECT: f"{md5}  /data/local/tmp/fleetctl-bin/busybox",
+            _ON_PATH + "md5sum /sdcard/fleetctl/build.tar.gz": hashlib.md5(b"0123456789").hexdigest(),
+        }
+    )
+    transport = _legacy(tmp_path, device)
+    assert transport._legacy_tools is not None
+    transport._prepare_toolset(transport._legacy_tools)
+    _netcat(monkeypatch, transport, [])
+    monkeypatch.setattr(transport, "_connect_to_listener", lambda: _FakeSink())
+
+    # Act
+    transport.put(payload, "/sdcard/fleetctl/build.tar.gz")
+
+    # Assert
+    assert not any("stat -c" in command for command in device.commands)

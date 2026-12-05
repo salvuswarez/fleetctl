@@ -15,6 +15,7 @@ from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import CommandFailedError, DeviceClosedHandshakeError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
 from fleetctl.packs.android.actions import free_bytes_from_df
 from fleetctl.packs.android.keys import AdbKeyStore
+from fleetctl.packs.android.legacy import LegacyTools
 
 LOGGER = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class AdbTransport:
         `shell_timeout_s` (float): Default per-command timeout.  <br>
         `transfer_timeout_s` (float): Default timeout for transfers, which must cover a whole archive rather than one round-trip.  <br>
         `auth_timeout_s` (float | None): How long the key handshake may wait, which is also how long someone has to accept the device's key prompt. ``None`` keeps the 10s default: routine connections should fail fast, and only a deliberate re-authorization should hold the line open long enough to walk to the screen.  <br>
+        `legacy_tools` (LegacyTools | None): Toolset to install on a box that has no toybox. ``None`` leaves such a box unable to transfer or unpack.  <br>
     """
 
     def __init__(
@@ -81,6 +83,7 @@ class AdbTransport:
         shell_timeout_s: float = _SHELL_TIMEOUT_S,
         transfer_timeout_s: float = _TRANSFER_TIMEOUT_S,
         auth_timeout_s: float | None = None,
+        legacy_tools: LegacyTools | None = None,
     ) -> None:
         self._address = address
         self._keys = keys
@@ -89,6 +92,10 @@ class AdbTransport:
         self._shell_timeout_s = shell_timeout_s
         self._transfer_timeout_s = transfer_timeout_s
         self._auth_timeout_s = _AUTH_TIMEOUT_S if auth_timeout_s is None else auth_timeout_s
+        self._legacy_tools = legacy_tools
+        # Set once the box is known to need the legacy toolset and has it:
+        # every command then runs with its directory first on PATH.
+        self._toolset_dir = ""
         self._device: Any = None
 
     @property
@@ -158,6 +165,36 @@ class AdbTransport:
                 raise TransportError(f"{self._address} is not reachable on port {self._port}", target=self._address) from exc
             raise _handshake_error(self._address, exc, prompted=prompted, timeout_s=self._auth_timeout_s if prompted else _AUTH_TIMEOUT_S) from exc
         self._device = device
+        if self._legacy_tools is not None:
+            self._prepare_toolset(self._legacy_tools)
+
+    def _prepare_toolset(self, tools: LegacyTools) -> None:
+        """Make sure a box without toybox has the pinned busybox, and route commands through it.
+
+        One command answers both questions, so a box that needs nothing pays a
+        single round-trip per connection. The installed copy is recognized by
+        its md5, which the box's own toolbox can compute; anything else there
+        is replaced.
+
+        **RAISES:**
+            `TransportError`: If the binary could not be installed intact.  <br>
+        """
+        binary = shlex.quote(tools.remote_binary)
+        answer = self.exec_ok(f"[ -x /system/bin/toybox ] && echo toybox || md5 {binary} 2>/dev/null", effect=Effect.READ)
+        if answer == "toybox":
+            return
+        if not answer.startswith(tools.md5):
+            local = tools.fetch()
+            LOGGER.info("Installing busybox on %s: it has no toybox", self._address)
+            self.exec_ok(f"mkdir -p {shlex.quote(tools.remote_dir)}", effect=Effect.MUTATING)
+            # Native push, which moved this 1.1MB binary intact on the AFTS
+            # that needs it; it is the payloads past a few MB that it stalls on.
+            self._push_native(local, tools.remote_binary)
+            self.exec_ok(f"chmod 755 {binary}", effect=Effect.MUTATING)
+            if not self.exec_ok(f"md5 {binary}", effect=Effect.READ).startswith(tools.md5):
+                raise TransportError(f"busybox did not install intact on {self._address}", target=self._address)
+            self.exec_ok(f"{binary} --install -s {shlex.quote(tools.remote_dir)}", effect=Effect.MUTATING)
+        self._toolset_dir = tools.remote_dir
 
     def close(self) -> None:
         """Close the connection. Idempotent."""
@@ -184,6 +221,8 @@ class AdbTransport:
             `CommandFailedError`: If the command could not be run. Never returned as an empty string — a dropped connection during a destructive command must not look like success.  <br>
         """
         timeout = timeout_s if timeout_s is not None else self._shell_timeout_s
+        if self._toolset_dir:
+            command = f"export PATH={shlex.quote(self._toolset_dir)}:$PATH; {command}"
         try:
             output = self._require_device().shell(command, transport_timeout_s=timeout, read_timeout_s=timeout)
         except Exception as exc:
@@ -265,7 +304,7 @@ class AdbTransport:
         **RAISES:**
             `TransportError`: If the stream failed. The partial file is kept, and the error says how much landed.  <br>
         """
-        listener = _NetcatListener(self._address, self._keys, self._port, f"toybox nc -l -p {NC_PORT} < {shlex.quote(remote_path)}")
+        listener = self._listener(f"< {shlex.quote(remote_path)}")
         listener.start()
         received = 0
         try:
@@ -361,7 +400,11 @@ class AdbTransport:
         return self._transfer_timeout_s + size / _TRANSFER_FLOOR_BYTES_PER_S
 
     def _stream_via_netcat(self, local_path: Path, remote_path: str, size: int) -> None:
-        listener = _NetcatListener(self._address, self._keys, self._port, f"toybox nc -l -p {NC_PORT} > {shlex.quote(remote_path)}")
+        # busybox `nc` keeps running after the sender hangs up while its own
+        # stdin -- the ADB shell's, which never closes -- is still open.
+        # Pointing that at /dev/null is what lets it flush and exit.
+        stdin = "< /dev/null " if self._toolset_dir else ""
+        listener = self._listener(f"{stdin}> {shlex.quote(remote_path)}")
         listener.start()
         try:
             sock = self._connect_to_listener()
@@ -369,16 +412,39 @@ class AdbTransport:
                 with open(local_path, "rb") as handle:
                     while chunk := handle.read(_CHUNK):
                         sock.sendall(chunk)
-                # Wait for the device-side file to reach full size before
-                # closing: closing early is exactly what makes nc drop its tail.
-                self._await_size(remote_path, size)
-                sock.shutdown(socket.SHUT_WR)
+                if self._toolset_dir:
+                    # A shared listener holds adb_shell's connection-wide lock
+                    # while it waits for output nc never prints, so any command
+                    # sent now blocks until nc exits -- a size poll here hung
+                    # the AFTS forever. Half-close instead: busybox nc flushes
+                    # and exits on it, and the digest check catches a short write.
+                    sock.shutdown(socket.SHUT_WR)
+                    listener.stop()
+                else:
+                    # Wait for the device-side file to reach full size before
+                    # closing: closing early is exactly what makes toybox nc drop its tail.
+                    self._await_size(remote_path, size)
+                    sock.shutdown(socket.SHUT_WR)
             finally:
                 sock.close()
         except OSError as exc:
             raise TransportError(f"Netcat upload to {self._address}:{remote_path} failed: {exc}", target=self._address) from exc
         finally:
             listener.stop()
+
+    def _listener(self, redirection: str) -> _NetcatListener:
+        """RETURNS: _NetcatListener: An `nc -l` with `redirection`, in the form this box can run.
+
+        A box on the legacy toolset is also one that serves a single ADB
+        session (the Fire OS 5.1.1 AFTS), and closes a second connection on
+        sight. Its listener runs as a second stream on this connection instead
+        -- ADB multiplexes streams, and the size and digest checks that run
+        while it holds the stream were verified on that box. Every other box
+        keeps the separate connection its transfers were verified with.
+        """
+        if self._toolset_dir:
+            return _NetcatListener(self._address, self._keys, self._port, f"nc -l -p {NC_PORT} {redirection}", share=self)
+        return _NetcatListener(self._address, self._keys, self._port, f"toybox nc -l -p {NC_PORT} {redirection}")
 
     def _connect_to_listener(self) -> socket.socket:
         """Connect to the device's listener, retrying while it binds."""
@@ -421,13 +487,15 @@ class _NetcatListener:
         `keys` (AdbKeyStore): Shared signer cache, so the second connection presents the same authorized identity.  <br>
         `port` (int): ADB port.  <br>
         `command` (str): The device-side `nc` command: one writing what it receives to a file (upload), or one reading a file out to the reader (download).  <br>
+        `share` (AdbTransport | None): Run the command as a second stream on this connection rather than dialling a new one, for a box that serves only one ADB session.  <br>
     """
 
-    def __init__(self, address: str, keys: AdbKeyStore, port: int, command: str) -> None:
+    def __init__(self, address: str, keys: AdbKeyStore, port: int, command: str, *, share: AdbTransport | None = None) -> None:
         self._address = address
         self._keys = keys
         self._port = port
         self._command = command
+        self._share = share
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"nc-listener-{address}")
 
@@ -436,13 +504,25 @@ class _NetcatListener:
         self._thread.start()
 
     def stop(self) -> None:
-        """Wait for the listener to exit now the transfer socket is closed."""
+        """Wait for the listener to exit now the transfer socket is closed.
+
+        **RAISES:**
+            `TransportError`: If a listener sharing the caller's connection is still running. It holds that connection's lock, so every later command would block behind it; failing now is the only alternative to hanging.  <br>
+        """
         self._thread.join(timeout=_SETTLE_TIMEOUT_S)
         if self._error is not None:
             LOGGER.debug("Netcat listener on %s ended with: %s", self._address, self._error)
+        if self._share is not None and self._thread.is_alive():
+            raise TransportError(f"nc on {self._address} did not exit after the transfer; its ADB connection is unusable", target=self._address)
 
     def _run(self) -> None:
         command = self._command
+        if self._share is not None:
+            try:
+                self._share.exec(command, timeout_s=_LISTENER_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 - surfaced through put()'s digest check
+                self._error = exc
+            return
         try:
             transport = AdbTransport(self._address, self._keys, port=self._port, use_netcat=False)
             transport.connect()

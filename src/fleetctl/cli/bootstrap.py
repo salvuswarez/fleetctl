@@ -133,7 +133,7 @@ class Container:
             `dict[str, Any]`: Settings for the pack's transport factory.  <br>
         """
         defaults = self.config.get("ssh")
-        settings: dict[str, Any] = {"key_dir": self.home / "keys", "audit": self.audit}
+        settings: dict[str, Any] = {"key_dir": self.home / "keys", "tools_dir": self.home / "tools", "audit": self.audit}
         if isinstance(defaults, dict):
             settings.update(defaults)
         if device is not None:

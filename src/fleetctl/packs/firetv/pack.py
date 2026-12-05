@@ -20,6 +20,7 @@ from fleetctl.packs.android import actions, devicesteps
 from fleetctl.packs.android.appmgr import AndroidAppManager
 from fleetctl.packs.android.devicestate import AndroidDeviceStateManager, DeviceStatePolicy
 from fleetctl.packs.android.keys import AdbKeyStore
+from fleetctl.packs.android.legacy import LegacyTools
 from fleetctl.packs.android.quirks import AndroidQuirks
 from fleetctl.packs.android.state import AndroidStateManager
 from fleetctl.packs.android.transport import ADB_PORT, AdbTransport
@@ -139,13 +140,18 @@ class FireTvPack:
 
         **PARAMETERS:**
             `device` (Device): The target.  <br>
-            `settings` (Mapping[str, Any]): Must carry `key_dir`, the directory holding ADB key material. May carry `auth_timeout_s`, how long to hold the handshake open for someone to accept the key prompt.  <br>
+            `settings` (Mapping[str, Any]): Must carry `key_dir`, the directory holding ADB key material. May carry `auth_timeout_s`, how long to hold the handshake open for someone to accept the key prompt, and `tools_dir`, where to cache the busybox a Fire OS 5 box needs.  <br>
 
         **RETURNS:**
             `AdbTransport`: A connected transport. The caller closes it.  <br>
         """
         keys = AdbKeyStore(Path(str(settings["key_dir"])), settings.get("audit"))
-        transport = AdbTransport(device.address, keys, use_netcat=self.quirks.push_via_netcat, auth_timeout_s=settings.get("auth_timeout_s"))
+        # Fire OS 5 (Android 5.1) has no toybox: nothing to receive or unpack
+        # an archive with. Newer Fire OS has it and never touches this.
+        legacy = LegacyTools.load(Path(str(settings["tools_dir"]))) if settings.get("tools_dir") else None
+        transport = AdbTransport(
+            device.address, keys, use_netcat=self.quirks.push_via_netcat, auth_timeout_s=settings.get("auth_timeout_s"), legacy_tools=legacy
+        )
         transport.connect()
         return transport
 
