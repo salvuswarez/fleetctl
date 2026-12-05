@@ -13,6 +13,7 @@ from typing import Any
 
 from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import CommandFailedError, DeviceClosedHandshakeError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
+from fleetctl.packs.android.actions import free_bytes_from_df
 from fleetctl.packs.android.keys import AdbKeyStore
 
 LOGGER = logging.getLogger(__name__)
@@ -311,14 +312,7 @@ class AdbTransport:
 
     def free_bytes(self, remote_path: str) -> int:
         """RETURNS: int: Free bytes on the filesystem holding `remote_path`, or 0 if `df` output could not be parsed."""
-        output = self.exec_ok(f"df -k {shlex.quote(remote_path)}", effect=Effect.READ)
-        lines = output.splitlines()
-        if len(lines) < 2:
-            return 0
-        for value in reversed(lines[-1].split()):
-            if value.isdigit():
-                return int(value) * 1024
-        return 0
+        return free_bytes_from_df(self.exec_ok(f"df -k {shlex.quote(remote_path)}", effect=Effect.READ))
 
     def put(self, local_path: Path, remote_path: str, *, effect: Effect = Effect.MUTATING) -> int:
         """Upload a file and verify it landed intact.

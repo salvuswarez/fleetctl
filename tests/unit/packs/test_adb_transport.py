@@ -327,6 +327,19 @@ def test_free_bytes_parses_df_output(tmp_path: Path) -> None:
     assert transport.free_bytes("/sdcard") == 600000 * 1024
 
 
+def test_free_bytes_reads_android5_toolbox_df_by_its_free_column(tmp_path: Path) -> None:
+    """Fire OS 5.1.1's toolbox `df` has no `-k`; its last column is the block size, which once read as 4MB free."""
+    # Arrange
+    output = "Filesystem               Size     Used     Free   Blksize\n-k: No such file or directory\n/sdcard                  5.6G     2.9G     2.7G   4096"
+    transport = _transport(tmp_path, _StubDevice(responses={"df -k /sdcard": output}))
+
+    # Act
+    free = transport.free_bytes("/sdcard")
+
+    # Assert
+    assert free == int(2.7 * 1024**3)
+
+
 def test_free_bytes_returns_zero_when_df_is_unparseable(tmp_path: Path) -> None:
     # Arrange
     transport = _transport(tmp_path, _StubDevice(responses={"df -k /sdcard": "nonsense"}))

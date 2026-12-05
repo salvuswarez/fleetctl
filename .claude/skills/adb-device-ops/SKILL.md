@@ -165,6 +165,7 @@ Ping-sweep notes: send **2 packets, not 1** — a single dropped ICMP packet on 
 | Auth times out on a known-good device | wrong key identity | check which key store the consumer uses |
 | Command truncated on a big directory | default 10s timeout | pass an explicit, size-scaled timeout |
 | Deploy fails mid-extract, no space | no pre-flight check | check free space for archive + extracted + headroom |
+| Box with GBs free reports **4MB** | Android 5 toolbox `df` (Fire OS 5.1.1, `AFTS`) rejects `-k` and prints `Size Used Free Blksize` with suffixes (`2.7G`); the last number is the block size, 4096. It has no `head`/`sort`/`wc` either | read the column by header — `free_bytes_from_df` in `packs/android/actions.py` |
 | Step reports success, nothing changed | exit status invisible | re-read state; require a count or a sentinel |
 | `addons/` partly extracted, `userdata/` absent | PAX archive from Python `tarfile` | `format=tarfile.GNU_FORMAT` |
 | Push succeeds, install does nothing | APK staged on `/sdcard` (FUSE) | stage in `/data/local/tmp` |

@@ -184,6 +184,21 @@ def test_check_reports_identity_uptime_and_space(pack: Any, device_context: Any)
     assert result.facts["free_mb"] == "2929"
 
 
+def test_check_reports_android5_free_space_from_the_free_column(device_context: Any) -> None:
+    """Observed on Fire OS 5.1.1: toolbox `df` rejects `-k` and prints suffixed sizes with a trailing block size."""
+    # Arrange
+    toolbox_df = (
+        "Filesystem               Size     Used     Free   Blksize\n-k: No such file or directory\n/sdcard                  5.6G     2.9G     2.7G   4096"
+    )
+    context = device_context(FakeTransport(responses={**HEALTH, "df -k /sdcard": toolbox_df}))
+
+    # Act
+    result = FireTvPack().check(context)
+
+    # Assert
+    assert result.facts["free_mb"] == "2764"
+
+
 @pytest.mark.parametrize("pack", [FireTvPack(), ShieldPack()])
 def test_check_survives_a_device_that_answers_nothing(pack: Any, device_context: Any) -> None:
     # Arrange
