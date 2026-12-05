@@ -6,8 +6,8 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, Sequence
 
-from fleetctl.core.discovery.claim import Claim, claim_hosts
-from fleetctl.core.discovery.sweep import Host, Sweeper
+from fleetctl.core.discovery.claim import Claim, claim_hosts, device_id_for
+from fleetctl.core.discovery.sweep import Host, Sweeper, arp_table
 from fleetctl.core.errors import FleetError
 from fleetctl.core.inventory.store import DeviceStore
 from fleetctl.core.transport.base import Transport
@@ -112,6 +112,7 @@ class Scanner:
         `inventory` (DeviceStore): Where recognized devices are recorded.  <br>
         `sweep` (Sweep): How to find hosts. Defaults to an ICMP sweep.  <br>
         `approval_connect` (Connector | None): Opens a transport that waits `APPROVAL_WINDOW_S` for the device to approve this key, for `authorize`. Defaults to ``None``, which falls back to `connect`.  <br>
+        `arp` (Callable[[], dict[str, str]]): Reads the local ARP cache, address to MAC. Used by `authorize`, which has no sweep to learn a MAC from. Defaults to `arp_table`.  <br>
     """
 
     packs: Sequence[DevicePack]
@@ -119,6 +120,7 @@ class Scanner:
     inventory: DeviceStore
     sweep: Sweep = field(default_factory=lambda: Sweeper().sweep)
     approval_connect: Connector | None = None
+    arp: Callable[[], dict[str, str]] = arp_table
 
     def authorize(self, address: str, *, mac: str = "", log: Callable[[str], None] | None = None) -> ScanOutcome:
         """Re-probe one address, holding the handshake open for its key prompt, and record the result.
@@ -142,7 +144,43 @@ class Scanner:
         if not self.packs:
             raise FleetError("No device packs are installed, so nothing can be identified.")
         patient = replace(self, connect=self.approval_connect or self.connect)
-        return patient._identify_and_record(f"{address}/32", [Host(address=address, mac=mac)], dry_run=False, note=log or (lambda message: None))
+        return patient._identify_and_record(
+            f"{address}/32", [Host(address=address, mac=mac)], dry_run=False, note=log or (lambda message: None), resolve_macs=True
+        )
+
+    def _with_arp_macs(self, claims: tuple[Claim, ...], note: Callable[[str], None]) -> tuple[Claim, ...]:
+        """Fill in MACs the ARP cache learned while the hosts were being claimed.
+
+        Read after claiming, not before: connecting is what puts the host in
+        the cache. A sweep reads it the same way, after pinging. Without it a
+        device recorded through `authorize` had no MAC, so reconciliation
+        could only match it by address, and a new DHCP lease would have made
+        it a second device.
+        """
+        if all(claim.host.mac for claim in claims):
+            return claims
+        table = self.arp()
+        filled: list[Claim] = []
+        for claim in claims:
+            mac = claim.host.mac or table.get(claim.host.address, "")
+            if not mac or mac == claim.host.mac:
+                if not claim.host.mac:
+                    note(f"No ARP entry for {claim.host.address}; recorded without a MAC")
+                filled.append(claim)
+                continue
+            host = replace(claim.host, mac=mac)
+            device = claim.device
+            if device is not None:
+                update: dict[str, str] = {"mac": mac}
+                # An id that was derived from the address (nothing better was
+                # known) is re-derived; one a pack derived from the device's
+                # own name or serial is left alone.
+                if device.id == device_id_for({}, claim.host):
+                    update["id"] = device_id_for({}, host)
+                device = device.model_copy(update=update)
+            note(f"MAC for {claim.host.address} read from the ARP table")
+            filled.append(replace(claim, host=host, device=device))
+        return tuple(filled)
 
     def run(self, subnet: str, *, dry_run: bool = False, log: Callable[[str], None] | None = None) -> ScanOutcome:
         """Sweep `subnet`, identify what answered, and record it.
@@ -169,9 +207,11 @@ class Scanner:
         note(f"{len(hosts)} host(s) responded on {subnet}")
         return self._identify_and_record(subnet, hosts, dry_run=dry_run, note=note)
 
-    def _identify_and_record(self, subnet: str, hosts: list[Host], *, dry_run: bool, note: Callable[[str], None]) -> ScanOutcome:
+    def _identify_and_record(self, subnet: str, hosts: list[Host], *, dry_run: bool, note: Callable[[str], None], resolve_macs: bool = False) -> ScanOutcome:
         """Claim `hosts` and merge what was recognized into the inventory; the half of a scan after the sweep."""
         claims = tuple(claim_hosts(hosts, self.packs, self.connect))
+        if resolve_macs:
+            claims = self._with_arp_macs(claims, note)
         outcome = ScanOutcome(subnet=subnet, claims=claims)
         for claim in outcome.identified:
             if claim.device is not None:
