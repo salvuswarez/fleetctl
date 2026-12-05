@@ -251,10 +251,49 @@ def health(runner: CommandRunner, *, storage_path: str = "/sdcard") -> dict[str,
     uptime = runner.exec_ok("cat /proc/uptime", effect=Effect.READ).split(" ")[0]
     if uptime:
         facts["uptime_hours"] = f"{float(uptime) / 3600:.1f}" if uptime.replace(".", "", 1).isdigit() else uptime
-    free = runner.exec_ok(f"df -k {shlex.quote(storage_path)}", effect=Effect.READ).splitlines()
-    if len(free) >= 2:
-        for value in reversed(free[-1].split()):
-            if value.isdigit():
-                facts["free_mb"] = str(int(value) // 1024)
-                break
+    free = free_bytes_from_df(runner.exec_ok(f"df -k {shlex.quote(storage_path)}", effect=Effect.READ))
+    if free:
+        facts["free_mb"] = str(free // (1024 * 1024))
     return facts
+
+
+_FREE_HEADERS = ("Available", "Avail", "Free")
+_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def free_bytes_from_df(output: str) -> int:
+    """Read the free space out of `df -k` output, in either format Android prints.
+
+    Android 6+ prints `Filesystem 1K-blocks Used Available ...` in KiB. Android 5's
+    toolbox `df` has no `-k`: it reports "-k: No such file or directory", then
+    prints `Filesystem Size Used Free Blksize` with unit suffixes (`2.7G`). Taking
+    the last number on the line, as this once did, read that format's `Blksize`
+    (4096) as KiB and reported a Fire OS 5.1.1 box with 2.7GB free as having 4MB,
+    which blocked every deploy to it. So the column is found by its header.
+
+    **PARAMETERS:**
+        `output` (str): What `df -k <path>` printed, stderr included.  <br>
+
+    **RETURNS:**
+        `int`: Free bytes, or `0` if the output could not be read. A suffixed value is toolbox-rounded to one decimal place.  <br>
+    """
+    lines = output.splitlines()
+    header = next((line.split() for line in lines if line.startswith("Filesystem")), None)
+    if header is None or len(lines) < 2:
+        return 0
+    column = next((header.index(name) for name in _FREE_HEADERS if name in header), None)
+    row = lines[-1].split()
+    if column is None or len(row) <= column:
+        return 0
+    return _to_bytes(row[column])
+
+
+def _to_bytes(value: str) -> int:
+    """RETURNS: int: `value` in bytes — bare digits are KiB, as `df -k` reports them; `0` if unreadable."""
+    if value.isdigit():
+        return int(value) * 1024
+    number, unit = value[:-1], value[-1:].upper()
+    try:
+        return int(float(number) * _UNITS[unit])
+    except (KeyError, ValueError):
+        return 0
