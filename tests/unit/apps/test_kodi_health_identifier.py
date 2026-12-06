@@ -133,6 +133,44 @@ def test_an_app_absent_on_its_own_platform_still_reports_the_skin(tmp_path: Path
     assert result.facts["arctic_fuse"] == "3.2.15"
 
 
+@pytest.mark.parametrize("platform", ["android", "linux"])
+def test_check_reports_the_architecture_kodi_itself_runs_as(tmp_path: Path, platform: str) -> None:
+    """The device's CPU says nothing about whether a 32-bit addon loads; the Kodi process's own ABI does."""
+    # Arrange
+    apps = _RecordingApps(installed=IDENTIFIERS[platform])
+
+    # Act
+    result = health.check(_context(tmp_path, platform, apps))
+
+    # Assert
+    assert result.facts["kodi_abi"] == "armeabi-v7a"
+
+
+def test_an_unanswered_architecture_is_left_out_rather_than_reported_blank(tmp_path: Path) -> None:
+    """Empty means "no answer", and a blank in the panel would read as one."""
+    # Arrange
+    apps = _RecordingApps(installed=IDENTIFIERS["android"])
+    apps.installed_abi = lambda identifier: ""  # type: ignore[method-assign]
+
+    # Act
+    result = health.check(_context(tmp_path, "android", apps))
+
+    # Assert
+    assert "kodi_abi" not in result.facts
+    assert result.facts["kodi_version"] == "21.3"
+
+
+def test_an_absent_kodi_reports_no_architecture(tmp_path: Path) -> None:
+    # Arrange
+    apps = _RecordingApps(installed="something.else")
+
+    # Act
+    result = health.check(_context(tmp_path, "android", apps))
+
+    # Assert
+    assert "kodi_abi" not in result.facts
+
+
 def test_the_spec_agrees_with_the_identifier_table() -> None:
     """`identifier_for` is what check now calls; it must resolve both."""
     # Act / Assert
