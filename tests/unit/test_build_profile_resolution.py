@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, cast
 
+import click
 import pytest
 
 from fleetctl.apps.kodi.pack import KodiApp
@@ -127,6 +128,45 @@ def test_an_explicit_profile_beats_the_captures_device(container: Container, tmp
 
     # Assert
     assert chain == KodiApp("gold").transforms
+
+
+def test_a_build_for_a_device_takes_that_devices_recipe_not_the_sources(container: Container, tmp_path: Path) -> None:
+    """The failure this prevents: Apply Gold from a stick's capture to a Deck
+    (or a Shield) built with the stick's recipe, and the deploy that followed
+    quietly sent the target an older build that did match it."""
+    # Arrange
+    source = _publish_capture(container, tmp_path, "stick-1_2.tar.gz", "stick-1")
+    flags: dict[str, Any] = {"source": source, "target_device": "deck-1"}
+
+    # Act
+    chain = _transforms_for(container, "kodi", flags)
+
+    # Assert
+    assert chain == KodiApp("deck").transforms
+    assert flags["profile"] == "deck"
+
+
+def test_an_explicit_profile_beats_the_target_device(container: Container, tmp_path: Path) -> None:
+    # Arrange
+    source = _publish_capture(container, tmp_path, "stick-1_3.tar.gz", "stick-1")
+    flags: dict[str, Any] = {"source": source, "target_device": "deck-1", "profile": "gold"}
+
+    # Act
+    chain = _transforms_for(container, "kodi", flags)
+
+    # Assert
+    assert chain == KodiApp("gold").transforms
+
+
+def test_a_build_for_an_unknown_device_is_refused(container: Container, tmp_path: Path) -> None:
+    """Falling back to the source's recipe would rebuild the very mismatch the flag exists to prevent."""
+    # Arrange
+    source = _publish_capture(container, tmp_path, "stick-1_4.tar.gz", "stick-1")
+    flags: dict[str, Any] = {"source": source, "target_device": "absent"}
+
+    # Act / Assert
+    with pytest.raises(click.ClickException, match="Unknown device: absent"):
+        _transforms_for(container, "kodi", flags)
 
 
 def test_device_vars_beat_the_packs_default(container: Container) -> None:

@@ -131,6 +131,21 @@ device's profile** rather than the newest overall. Both matter because `kodi-ref
 mixed fleet without naming a build — publishing one Deck build made it the newest, and every Fire
 Stick would have received it.
 
+**A build made for another device must say so.** By default a build takes the recipe of the device
+that was *captured*. Apply Gold from a Fire TV to the Shield therefore produced a `gold` build; the
+deploy that followed named no build, passed over it as the wrong profile, and restored the Shield's
+own day-old `shield` build — reporting success, with older addons. Two fixes, both needed:
+
+- `kodi.build` takes `target_device`, which outranks the source device (an explicit `profile` still
+  outranks both). The panel sends the Apply Gold target.
+- A chained deploy names the build by the `build` fact the build step now reports, so a mismatch
+  fails loudly instead of resolving to something else. A deploy that does pick for itself logs the
+  build it chose and every newer one it passed over.
+
+A Fire TV capture can carry 32-bit ARM binary addons (`inputstream.adaptive`, `inputstream.rtmp`,
+`pvr.iptvsimple` on the AFTS). Whether a 64-bit Kodi can load them is `_require_runnable`'s call at
+deploy, before any transfer — expect it to refuse rather than to ship them broken.
+
 ## Caches the deploy path does not invalidate
 
 Two instances of one shape: content is replaced, an index that describes it is not.

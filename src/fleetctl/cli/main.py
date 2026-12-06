@@ -297,13 +297,21 @@ def _transforms_for(container: Container, provider: str, flags: dict[str, Any]) 
     The resolved name is written back into `flags` so the build step records it
     on the artifact, which is what lets `deploy` reject a mismatched build.
 
+    A build made *for* a device takes that device's recipe, not the source's.
+    Without it, Apply Gold from a Fire TV capture to a Shield produced a `gold`
+    build, and the deploy that followed — naming no build — passed over it and
+    restored the Shield's own day-old build, reporting success.
+
     **PARAMETERS:**
         `container` (Container): The composition root's wiring.  <br>
         `provider` (str): Id of the app that registered the step.  <br>
-        `flags` (dict[str, Any]): Step parameters. An explicit `profile` wins; `source` names the capture to build from.  <br>
+        `flags` (dict[str, Any]): Step parameters. An explicit `profile` wins, then `target_device` (the device the build is for), then the device behind `source` (the capture to build from).  <br>
 
     **RETURNS:**
         `tuple`: The chain, or empty if the provider has no transforms.  <br>
+
+    **RAISES:**
+        `click.ClickException`: If `target_device` names no known device — building with a guessed recipe is the failure this flag exists to prevent.  <br>
     """
     try:
         app = container.registry.app_pack(provider)
@@ -313,10 +321,21 @@ def _transforms_for(container: Container, provider: str, flags: dict[str, Any]) 
     if chain_for is None:
         return tuple(getattr(app, "transforms", ()))
 
-    profile = str(flags.get("profile") or "") or _profile_for_source(container, provider, flags.get("source"))
+    profile = str(flags.get("profile") or "") or _profile_for_target(container, provider, flags.get("target_device"))
+    profile = profile or _profile_for_source(container, provider, flags.get("source"))
     chain = tuple(chain_for(profile or None))
     flags["profile"] = profile or getattr(app, "profile", "")
     return chain
+
+
+def _profile_for_target(container: Container, provider: str, target: Any) -> str:
+    """RETURNS: str: The profile the device a build is for needs, or empty when no target was named."""
+    if not target:
+        return ""
+    device = container.inventory.get(str(target))
+    if device is None:
+        raise click.ClickException(f"Unknown device: {target}")
+    return _app_profile(container, provider, device)
 
 
 def _profile_for_source(container: Container, provider: str, source: Any) -> str:
