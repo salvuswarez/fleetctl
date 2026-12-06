@@ -242,6 +242,47 @@ def test_devices_list_reads_the_inventory(workspace: Path) -> None:
     assert "192.168.1.50" in result.output
 
 
+def test_devices_rename_shows_the_new_name_in_the_listing(workspace: Path) -> None:
+    # Act
+    renamed = _invoke(workspace, "devices", "rename", "stick-1", "Living Room")
+    listed = _invoke(workspace, "devices", "list")
+
+    # Assert
+    assert renamed.exit_code == 0, renamed.output
+    assert "'Living Room'" in listed.output
+
+
+def test_devices_rename_clear_drops_the_rename(workspace: Path) -> None:
+    # Arrange
+    _invoke(workspace, "devices", "rename", "stick-1", "Living Room")
+
+    # Act
+    result = _invoke(workspace, "devices", "rename", "stick-1", "--clear")
+
+    # Assert
+    assert result.exit_code == 0, result.output
+    assert "Living Room" not in _invoke(workspace, "devices", "list").output
+
+
+@pytest.mark.parametrize("args", [("stick-1",), ("stick-1", "Living Room", "--clear")])
+def test_devices_rename_needs_exactly_one_of_a_name_or_clear(workspace: Path, args: tuple[str, ...]) -> None:
+    # Act
+    result = _invoke(workspace, "devices", "rename", *args)
+
+    # Assert
+    assert result.exit_code != 0
+    assert "--clear" in result.output
+
+
+def test_devices_rename_of_an_unknown_device_fails_cleanly(workspace: Path) -> None:
+    # Act
+    result = _invoke(workspace, "devices", "rename", "absent", "Living Room")
+
+    # Assert
+    assert result.exit_code != 0
+    assert "Unknown device" in result.output
+
+
 def test_devices_list_is_empty_without_an_inventory(tmp_path: Path) -> None:
     # Act
     result = _invoke(tmp_path, "devices", "list")

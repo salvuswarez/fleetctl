@@ -11,6 +11,7 @@ import click
 import yaml
 
 from fleetctl._version import get_version
+from fleetctl.agent.toolkit import Toolkit
 from fleetctl.cli.bootstrap import Container, build_container
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.config.layering import for_device
@@ -107,7 +108,28 @@ def devices_list(ctx: click.Context) -> None:
     for device in known:
         tags = ",".join(device.tags) or "-"
         marker = "" if device.is_actionable else f"  [{device.status.value}]"
-        click.echo(f"{device.id:<16} {device.type or '?':<10} {device.address or '?':<16} tags={tags}{marker}")
+        click.echo(f"{device.id:<16} {device.type or '?':<10} {device.address or '?':<16} {device.label!r:<28} tags={tags}{marker}")
+
+
+@devices.command(name="rename")
+@click.argument("device_id")
+@click.argument("name", required=False, default="")
+@click.option("--clear", is_flag=True, help="Drop the rename, so the device shows the name it reports again.")
+@click.pass_context
+def devices_rename(ctx: click.Context, device_id: str, name: str, clear: bool) -> None:
+    """Give DEVICE_ID the name fleetctl shows for it.
+
+    The device itself keeps its own name: a Fire TV restores its Amazon-account
+    name at every boot, so rename the box itself there.
+    """
+    if bool(name) == clear:
+        raise click.UsageError("Give a NAME, or --clear to remove the rename.")
+    container = _container(ctx)
+    try:
+        result = Toolkit(container, actor=container.actor).rename_device(device_id, "" if clear else name)
+    except FleetError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"{result['id']} is now shown as {result['name']!r}")
 
 
 @main.command(name="config")

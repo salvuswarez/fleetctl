@@ -187,6 +187,32 @@ class DeviceStore:
             assert result is not None
             return result
 
+    def rename(self, device_id: str, display_name: str) -> Device:
+        """Give one device a display name, persisting immediately.
+
+        The name is stored beside the one the device reports rather than over
+        it: a scan rewrites `name` from the box every time, so a rename kept
+        there would last until the next sweep.
+
+        **PARAMETERS:**
+            `device_id` (str): The device to rename.  <br>
+            `display_name` (str): The new name, already normalized. Empty clears it, so the device shows its own name again.  <br>
+
+        **RETURNS:**
+            `Device`: The updated device.  <br>
+
+        **RAISES:**
+            `FleetError`: If `device_id` is not in the inventory.  <br>
+        """
+        with self._lock:
+            devices = self._load()
+            index = next((position for position, device in enumerate(devices) if device.id == device_id), None)
+            if index is None:
+                raise FleetError(f"Unknown device: {device_id}")
+            devices[index] = devices[index].model_copy(update={"display_name": display_name})
+            self._save(devices)
+            return devices[index]
+
     def _load(self) -> builtins.list[Device]:
         if not self._path.exists():
             return []

@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 from fleetctl.cli.bootstrap import Container
 from fleetctl.core.errors import FleetError
-from fleetctl.core.inventory.device import normalize_tag
+from fleetctl.core.inventory.device import normalize_display_name, normalize_tag
 from fleetctl.core.observability.audit import AuditEvent, AuditKind, Outcome
 from fleetctl.core.observability.correlation import correlate
 from fleetctl.core.operations.registry import OperationHandle, OperationStatus
@@ -59,14 +59,24 @@ class Toolkit:
     # -- Reads -------------------------------------------------------------
 
     def list_devices(self) -> list[dict[str, Any]]:
-        """RETURNS: list[dict[str, Any]]: The full inventory record for every known device, including ones flagged unusable."""
+        """The full inventory record for every known device, including ones flagged unusable.
+
+        `name` is the name to show, a rename included, so every consumer that
+        already displays it follows a rename without changing. What the box
+        itself reports stays available as `reported_name`.
+
+        **RETURNS:**
+            `list[dict[str, Any]]`: One record per device.  <br>
+        """
         return [
             {
                 "id": device.id,
                 "type": device.type or None,
                 "address": device.address or None,
                 "mac": device.mac or None,
-                "name": device.name or None,
+                "name": device.label,
+                "display_name": device.display_name or None,
+                "reported_name": device.name or None,
                 "model": device.model or None,
                 "serial": device.serial or None,
                 "os_version": device.os_version or None,
@@ -506,6 +516,41 @@ class Toolkit:
             `FleetError`: If `device_id` is not in the inventory.  <br>
         """
         return self._apply_tag(device_id, "gold", action="inventory.set_gold_device")
+
+    def rename_device(self, device_id: str, name: str) -> dict[str, Any]:
+        """Give a device the name fleetctl and its consumers show for it.
+
+        Only the inventory changes; the box keeps the name it reports. A Fire
+        TV restores its Amazon-account name at every boot, so writing a new one
+        onto it would report success and quietly revert. Renaming the box
+        itself is done in the Amazon account, and the next scan reads it back
+        as `reported_name`.
+
+        **PARAMETERS:**
+            `device_id` (str): The device to rename.  <br>
+            `name` (str): The new name. Empty clears the rename, so the device shows its own name again.  <br>
+
+        **RETURNS:**
+            `dict[str, Any]`: The id, the name now shown, the display name (or ``None`` once cleared), and the name the device reports.  <br>
+
+        **RAISES:**
+            `FleetError`: If `device_id` is not in the inventory.  <br>
+            `ConfigError`: If `name` is too long or carries control characters.  <br>
+        """
+        display_name = normalize_display_name(name)
+        before = self.container.inventory.get(device_id)
+        device = self.container.inventory.rename(device_id, display_name)
+        with correlate(actor=self.actor):
+            self.container.audit.write(
+                AuditEvent.build(
+                    AuditKind.CONFIG,
+                    "inventory.rename_device",
+                    target=device_id,
+                    outcome=Outcome.OK,
+                    detail={"surface": "agent", "from": before.label if before else "", "to": device.label},
+                )
+            )
+        return {"id": device.id, "name": device.label, "display_name": device.display_name or None, "reported_name": device.name or None}
 
     def forget_device(self, device_id: str) -> dict[str, Any]:
         """Drop a device from the inventory, so it returns only when a scan finds it again.
