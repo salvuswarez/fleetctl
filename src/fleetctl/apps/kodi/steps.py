@@ -129,10 +129,13 @@ def build(context: TransformStepContext) -> StepResult:
     meta = {"app": APP_ID, "source": ref.wire, "profile": recipe, "machines": ",".join(machines)}
     info = context.artifacts.put(output, build_ref, meta=meta)
     context.handle.log(f"Build ready: {build_ref.wire} ({info.size // 1024}KB)")
+    # `build` is in the facts as well as the artifacts because facts are what an
+    # operation snapshot carries: a caller chaining a deploy must send exactly
+    # this build, and "the newest one" is not always it.
     return StepResult(
         summary=f"Built {build_ref.wire}",
         artifacts={"build": build_ref},
-        facts={"source": ref.wire, "profile": recipe, "machines": ",".join(machines)},
+        facts={"build": build_ref.wire, "source": ref.wire, "profile": recipe, "machines": ",".join(machines)},
     )
 
 
@@ -279,12 +282,20 @@ def _require_runnable(context: DeviceStepContext, ref: ArtifactRef) -> None:
         )
 
 
+_SKIPPED_SHOWN = 3
+
+
 def _latest_for_profile(context: DeviceStepContext, wanted: str) -> ArtifactRef:
-    """Pick the newest build shaped for this device.
+    """Pick the newest build shaped for this device, and say so in the log.
 
     A workflow that names no build deploys to a mixed fleet, so "newest
     overall" is the wrong answer: one Steam Deck build published after a gold
     one would otherwise be sent to every Fire Stick.
+
+    The choice is logged, with any newer build it passed over, because passing
+    over is silent otherwise. A device once received its own day-old build
+    nine minutes after a newer build shaped for different hardware was
+    published for it, and the operation read as a plain success.
 
     **RETURNS:**
         `ArtifactRef`: The newest build whose profile matches.  <br>
@@ -292,10 +303,20 @@ def _latest_for_profile(context: DeviceStepContext, wanted: str) -> ArtifactRef:
     **RAISES:**
         `FleetError`: If no build for this profile exists.  <br>
     """
+    skipped: list[str] = []
     # `list` is already newest-first.
     for info in context.artifacts.list(BUILDS):
-        if _profile_of(info) == wanted:
-            return info.ref
+        built = _profile_of(info)
+        if built != wanted:
+            skipped.append(f"{info.ref.wire} ({built})")
+            continue
+        source = str(info.meta.get("source") or "")
+        context.handle.log(f"No build named; using {info.ref.wire}, the newest {wanted!r} build" + (f", made from {source}" if source else ""))
+        if skipped:
+            more = len(skipped) - _SKIPPED_SHOWN
+            shown = ", ".join(skipped[:_SKIPPED_SHOWN]) + (f" and {more} more" if more > 0 else "")
+            context.handle.log(f"Passed over newer builds shaped for other hardware: {shown}")
+        return info.ref
     raise FleetError(f"No build with the {wanted!r} profile that {context.device.id} needs; build one from a capture of this device")
 
 

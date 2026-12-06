@@ -8,6 +8,7 @@ device, but `apps/kodi` never wrote one. That is decision 3 working.
 from __future__ import annotations
 
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -426,6 +427,86 @@ def test_deploy_without_a_named_build_picks_one_for_this_device(tmp_path: Path, 
     # Assert
     assert gold_ref.wire in result.summary
     assert deck_ref.name not in result.summary
+
+
+def test_a_build_names_itself_in_its_facts(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """Facts are what an operation snapshot carries, so they are how a caller
+    chaining build -> deploy learns exactly which build to send."""
+    # Arrange
+    context = _transform_context(tmp_path, store, {"source": capture_artifact.wire})
+
+    # Act
+    result = steps.build(context)
+
+    # Assert
+    assert result.facts["build"] == result.artifacts["build"].wire
+
+
+def _two_profile_store(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> tuple[ArtifactRef, ArtifactRef]:
+    """RETURNS: tuple: A shield build and a NEWER gold build, both made from one payload."""
+    built = steps.build(_transform_context(tmp_path, store, {"source": capture_artifact.wire}))
+    payload = store.get(built.artifacts["build"], tmp_path / "payload.tar.gz")
+    store.delete(built.artifacts["build"])  # timestamp-named; would outsort the fixed-date fixtures below
+    shield_ref = ArtifactRef(kind=steps.BUILDS, name="build_20260101_000000.tar.gz")
+    gold_ref = ArtifactRef(kind=steps.BUILDS, name="build_20260102_000000.tar.gz")
+    store.put(payload, shield_ref, meta={"app": "kodi", "profile": "shield", "source": "captures/shield_1.tar.gz"})
+    store.put(payload, gold_ref, meta={"app": "kodi", "profile": "gold", "source": "captures/stick_1.tar.gz"})
+    return shield_ref, gold_ref
+
+
+def _restoring_transport(ref: ArtifactRef) -> AuditingTransport:
+    """RETURNS: AuditingTransport: A device scripted to accept a restore of `ref`."""
+    name = ref.name
+    inner = FakeTransport(
+        responses={
+            CLEAR_STAGING: "",
+            f"mkdir -p {ROOT}": "",
+            f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
+            f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
+            f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
+            f"gzip -d /sdcard/fleetctl/{name}": "",
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+        }
+    )
+    return AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
+
+
+def test_deploy_logs_the_build_it_chose_and_the_newer_one_it_passed_over(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """The failure this exists for: a Shield given its own day-old build while a
+    newer gold build sat beside it, and the operation read as a plain success."""
+    # Arrange
+    shield_ref, gold_ref = _two_profile_store(tmp_path, store, capture_artifact)
+    transport = _restoring_transport(shield_ref)
+    registry = OperationRegistry()
+    context = replace(_device_context(tmp_path, store, transport, {"profile": "shield"}, "ws-log"), handle=registry.start("op-log", steps.DEPLOY.id, "stick-1"))
+
+    # Act
+    steps.deploy(context)
+
+    # Assert
+    operation = registry.get("op-log")
+    assert operation is not None
+    logged = " | ".join(entry["message"] for entry in operation.logs)
+    assert f"using {shield_ref.wire}, the newest 'shield' build, made from captures/shield_1.tar.gz" in logged
+    assert f"Passed over newer builds shaped for other hardware: {gold_ref.wire} (gold)" in logged
+
+
+def test_deploy_of_a_named_build_logs_no_choice(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """Naming a build is a decision already made; there is nothing to explain."""
+    # Arrange
+    shield_ref, _ = _two_profile_store(tmp_path, store, capture_artifact)
+    transport = _restoring_transport(shield_ref)
+    registry = OperationRegistry()
+    config: dict[str, object] = {"profile": "shield", "build": shield_ref.wire}
+    context = replace(_device_context(tmp_path, store, transport, config, "ws-named"), handle=registry.start("op-named", steps.DEPLOY.id, "stick-1"))
+
+    # Act
+    steps.deploy(context)
+
+    # Assert
+    operation = registry.get("op-named")
+    assert operation is not None
+    assert not [entry for entry in operation.logs if "Passed over" in entry["message"] or "No build named" in entry["message"]]
 
 
 def test_deploy_says_what_to_build_when_nothing_matches(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
