@@ -243,10 +243,18 @@ that simply stops, with no cleanup `rm -f` after it.
 
 **Releasing to it:** tag `vX.Y.Z` and push it, bump the pin in
 `/homeassistant/custom_components/fleetctl/manifest.json` (keep a
-`manifest.json.vOLD.bak`), run the config check, then restart. Whether HA reinstalls
-a `pkg @ git+…@tag` requirement when only the tag changes is **unconfirmed**:
-a URL requirement carries no version specifier for HA to compare against.
-Prove the new code is live by its behaviour in the audit trail, not by the pin.
+`manifest.json.vOLD.bak`), run the config check, then restart. A tag-only change
+**does** make HA reinstall the `pkg @ git+…@tag` requirement: on 2026-12-06 the
+running code's traceback line numbers matched v0.3.32 and not v0.3.31, the day
+after a tag-only bump. The setup of `fleetctl` also stalls HA's startup visibly
+("Waiting for integrations to complete setup") while it builds.
+
+Nothing logs the installed version, and HA records the install at INFO, which it
+does not keep. To see what is running, take a fleetctl traceback from
+`ha core logs` (the power poller produces one for any unreachable device) and
+match its `file, line N` frames against `git show vX.Y.Z:<path>` for the
+candidate tags. That works only for files the release changed; otherwise prove
+it by behaviour in the audit trail.
 
 ## Related
 
