@@ -24,11 +24,19 @@ DEFAULT_ARCH = "armeabi-v7a"
 # platform and no other.
 ANDROID = "android"
 
-# Anything carrying one of these is a pre-release. A fleet should not drift
-# onto a nightly because it happened to sort highest.
-UNSTABLE_MARKERS = ("beta", "rc", "alpha", "nightly", "dev")
+# A codename that is one of these words is not a codename. Matched whole,
+# never as a substring: a substring test would dismiss a release whose
+# codename merely contains "rc" or "dev", leaving the fleet on an older Kodi.
+UNSTABLE_MARKERS = ("beta", "rc", "alpha", "nightly", "dev", "preview", "pre")
 
 _VERSION = re.compile(r"kodi-(\d+(?:\.\d+)*)")
+
+# How the mirror names a final release: `kodi-21.3-Omega-armeabi-v7a.apk`. A
+# pre-release adds a suffix to the codename -- `Piers_rc2`, `Leia_rc5.2`,
+# `Omega_beta3` -- so a codename of letters alone is the positive mark of a
+# release. Looking for pre-release words instead let anything unlisted through:
+# GitHub tags alphas `22.0a3`, and an `_a3` file would have outranked 21.3.
+_RELEASE_NAME = re.compile(r"^kodi-\d+(?:\.\d+)*-(?P<codename>[A-Za-z]+)-")
 _DOWNLOAD_TIMEOUT_S = 120.0
 _INDEX_TIMEOUT_S = 30.0
 _CHUNK = 65536
@@ -69,9 +77,9 @@ def version_key(name: str) -> tuple[int, ...]:
 
 
 def is_stable(name: str) -> bool:
-    """RETURNS: bool: Whether an APK filename looks like a stable release."""
-    lowered = name.lower()
-    return not any(marker in lowered for marker in UNSTABLE_MARKERS)
+    """RETURNS: bool: Whether an APK filename is a final release: a version, then a codename of letters alone that is not itself a pre-release word."""
+    match = _RELEASE_NAME.match(name)
+    return match is not None and match.group("codename").lower() not in UNSTABLE_MARKERS
 
 
 def parse_index(html: str, arch: str = DEFAULT_ARCH) -> list[str]:
