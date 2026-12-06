@@ -172,6 +172,10 @@ Two traps these encode, worth keeping even if the scripts rot:
 - **Both pin `KEY_DIR` to `~/.fleetctl/keys`** to match `cli/bootstrap.py`. A
   script with its own key directory presents a *different ADB identity*, and
   the authorization you tapped on-screen does not carry over.
+- **Pass `tools_dir` too** (`~/.fleetctl/tools`, as `cli/bootstrap.py` does). Without
+  it a Fire OS 5 box never gets its busybox, so the first upload is refused on the
+  netcat port. Copy the full settings mapping the composition root builds, not just
+  the key directory.
 - **Never substring-match a path against `ls` output** to test existence — the
   failure message *contains* the path, so the probe reads as success when it
   failed. Echo a sentinel (`&& echo FLEETCTL_OK`) instead.

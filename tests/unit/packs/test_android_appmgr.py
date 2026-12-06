@@ -158,6 +158,33 @@ def test_stopping_an_app_force_stops_it() -> None:
     assert "am force-stop org.xbmc.kodi" in transport.commands()
 
 
+def test_where_monkey_lists_several_launcher_activities_the_first_is_started() -> None:
+    """Observed for Prime Video on a Fire OS 5.1.1 AFTS: two LAUNCHER matches, in
+    the package manager's priority order, which is the one a launcher uses."""
+    # Arrange
+    package = "com.amazon.avod"
+    first = f"{package}/com.amazon.avod.client.activity.FireTvHomeScreenActivity"
+    listing = (
+        "// Selecting main activities from category android.intent.category.LAUNCHER\n"
+        f"//   + Using main activity com.amazon.avod.client.activity.FireTvHomeScreenActivity (from package {package})\n"
+        f"//   + Using main activity com.amazon.avod.client.activity.SplashScreenActivity (from package {package})\n"
+        "Events injected: 0"
+    )
+    transport = FakeTransport(
+        responses={
+            f"monkey -p {package} -c android.intent.category.LAUNCHER -v -v 0": listing,
+            f"am start -n {first}": "Starting: Intent",
+            f"pidof {package}": "4321",
+        }
+    )
+
+    # Act
+    AndroidAppManager(transport).launch(package)
+
+    # Assert
+    assert f"am start -n {first}" in transport.commands()
+
+
 HEALTH = {
     "getprop ro.product.model": "AFTKA",
     "getprop ro.product.manufacturer": "Amazon",

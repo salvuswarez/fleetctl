@@ -93,6 +93,17 @@ what left it behind.
 - **Send no command while that listener runs.** adb_shell holds a connection-wide lock while a
   stream waits for output, and `nc` prints none, so a size poll mid-transfer deadlocked forever.
   Half-close, wait for `nc` to exit, then check the digest.
+- **Only when the transport settings carry `tools_dir`.** `FireTvPack.transport_for` loads
+  `LegacyTools` from it; `cli/bootstrap.py` passes `home / "tools"`. A hand-built transport without it
+  skips busybox entirely, and the first `put()` dies with `ConnectionRefusedError` on port 5599: there
+  is no `nc` to listen.
+- **There is no `cmd` binary either** (`cmd: not found`, exit 127; it arrived in Android 7), and
+  no `pm query-activities`. `dumpsys package` lists MAIN activities without categories, which picks
+  wrong for any app with several (Prime Video has seven). `actions.launch_activity` therefore falls
+  back to `monkey -p <pkg> -c <category> -v -v 0`: zero events, so it resolves and starts nothing,
+  printing `+ Using main activity <class> (from package <pkg>)` in priority order, or
+  `No activities found to run` (exit 252). Verified on the AFTS 2026-12-06 for the Fire TV YouTube
+  apps, Kodi and Prime Video, with the foreground activity unchanged.
 
 ## Archives: never `tar czf`
 

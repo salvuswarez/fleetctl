@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 from dataclasses import dataclass
 from typing import Iterable, Mapping
@@ -189,6 +190,10 @@ def power_state(runner: CommandRunner) -> str:
     return ""
 
 
+_LAUNCHER_CATEGORIES = ("android.intent.category.LEANBACK_LAUNCHER", "android.intent.category.LAUNCHER")
+_MONKEY_MATCH = re.compile(r"\+ Using main activity (\S+) \(from package (\S+)\)")
+
+
 def launch_activity(runner: CommandRunner, package: str) -> str:
     """Resolve a package's launchable activity, without knowing what the package is.
 
@@ -197,6 +202,12 @@ def launch_activity(runner: CommandRunner, package: str) -> str:
     launcher entry and a phone one. Leanback is tried first because on a TV
     that is the entry the launcher itself would use.
 
+    `cmd` arrived in Android 7. A Fire OS 5 box (Android 5.1) answers
+    `cmd: not found`, which `exec_ok` reads as "no activity", so when `cmd`
+    resolves nothing `monkey` is asked instead. `dumpsys package` is no
+    substitute there: on Android 5 its resolver table lists MAIN activities
+    without their categories, and Prime Video alone has seven of them.
+
     **PARAMETERS:**
         `runner` (CommandRunner): Connection to the device.  <br>
         `package` (str): Package to resolve.  <br>
@@ -204,7 +215,7 @@ def launch_activity(runner: CommandRunner, package: str) -> str:
     **RETURNS:**
         `str`: A ``package/activity`` component, or ``""`` when the package exposes no launchable activity.  <br>
     """
-    for category in ("android.intent.category.LEANBACK_LAUNCHER", "android.intent.category.LAUNCHER"):
+    for category in _LAUNCHER_CATEGORIES:
         output = runner.exec_ok(
             f"cmd package resolve-activity --brief -c {category} -a android.intent.action.MAIN {shlex.quote(package)}",
             effect=Effect.READ,
@@ -214,6 +225,26 @@ def launch_activity(runner: CommandRunner, package: str) -> str:
             candidate = line.strip()
             if candidate.startswith(f"{package}/"):
                 return candidate
+    for category in _LAUNCHER_CATEGORIES:
+        component = _resolve_with_monkey(runner, package, category)
+        if component:
+            return component
+    return ""
+
+
+def _resolve_with_monkey(runner: CommandRunner, package: str, category: str) -> str:
+    # With an event count of 0, monkey queries the package manager for
+    # MAIN + `category`, prints each match at `-v -v`, and injects nothing:
+    # on a Fire OS 5 AFTS the foreground activity was the same record before
+    # and after. It is still declared MUTATING, because it registers itself as
+    # the activity controller and sends a (non-persistent) rotation event on
+    # the way out. Matches arrive in the package manager's priority order, so
+    # the first is the one a launcher would pick.
+    output = runner.exec_ok(f"monkey -p {shlex.quote(package)} -c {category} -v -v 0", effect=Effect.MUTATING)
+    for line in output.splitlines():
+        match = _MONKEY_MATCH.search(line)
+        if match and match.group(2) == package:
+            return f"{package}/{match.group(1)}"
     return ""
 
 
