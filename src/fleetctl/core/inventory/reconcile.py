@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from fleetctl.core.inventory.device import Device
 
 # Never touched by discovery: hand-maintained, or owned by an app pack.
-_PRESERVED_FIELDS = ("tags", "vars")
+# `display_name` is the rename; `name` beside it is what the box reports and
+# is refreshed on every scan, which is why a rename cannot live there.
+_PRESERVED_FIELDS = ("tags", "vars", "display_name")
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +109,7 @@ def merge_device(existing: Device, found: Device) -> Device:
         `found` (Device): What discovery reported.  <br>
 
     **RETURNS:**
-        `Device`: The merged record. Fields the probe left empty keep their stored value, and `tags`/`vars` are never touched by discovery.  <br>
+        `Device`: The merged record. Fields the probe left empty keep their stored value, and `tags`/`vars`/`display_name` are never touched by discovery.  <br>
     """
     merged = existing.model_dump(mode="json")
     for key, value in found.model_dump(mode="json").items():

@@ -698,6 +698,65 @@ def test_a_tag_change_is_audited_because_it_can_change_what_may_reach_a_device(t
     assert actions == ["inventory.set_tag", "inventory.clear_tag"]
 
 
+def test_a_rename_becomes_the_name_every_consumer_shows(tmp_path: Path) -> None:
+    """Home Assistant and the panel display `name`; carrying the rename there
+    is what lets them follow it without each learning a new field."""
+    # Arrange
+    devices = "devices:\n  - id: stub-1\n    type: stub\n    address: 192.168.1.50\n    name: Example Fire TV\n"
+    toolkit = _toolkit(tmp_path, PERMISSIVE, devices=devices)
+
+    # Act
+    result = toolkit.rename_device("stub-1", "  Living Room ")
+
+    # Assert
+    listed = toolkit.list_devices()[0]
+    assert result == {"id": "stub-1", "name": "Living Room", "display_name": "Living Room", "reported_name": "Example Fire TV"}
+    assert (listed["name"], listed["display_name"], listed["reported_name"]) == ("Living Room", "Living Room", "Example Fire TV")
+
+
+def test_clearing_a_rename_shows_the_devices_own_name_again(tmp_path: Path) -> None:
+    # Arrange
+    devices = "devices:\n  - id: stub-1\n    type: stub\n    address: 192.168.1.50\n    name: Example Fire TV\n"
+    toolkit = _toolkit(tmp_path, PERMISSIVE, devices=devices)
+    toolkit.rename_device("stub-1", "Living Room")
+
+    # Act
+    result = toolkit.rename_device("stub-1", "")
+
+    # Assert
+    assert (result["name"], result["display_name"]) == ("Example Fire TV", None)
+
+
+def test_a_rename_is_audited_with_both_names(tmp_path: Path) -> None:
+    """The audit trail is the durable record; a rename with no trace leaves
+    "which device was this" unanswerable when reading old operations back."""
+    # Arrange
+    devices = "devices:\n  - id: stub-1\n    type: stub\n    address: 192.168.1.50\n    name: Example Fire TV\n"
+    toolkit = _toolkit(tmp_path, PERMISSIVE, devices=devices)
+
+    # Act
+    toolkit.rename_device("stub-1", "Living Room")
+
+    # Assert
+    events = [event for event in toolkit.container.audit.records() if event.action == "inventory.rename_device"]
+    assert len(events) == 1
+    assert events[0].target == "stub-1"
+    assert (events[0].detail["from"], events[0].detail["to"]) == ("Example Fire TV", "Living Room")
+
+
+def test_an_unusable_name_is_refused_before_anything_is_written(tmp_path: Path) -> None:
+    # Arrange
+    toolkit = _toolkit(tmp_path, PERMISSIVE)
+
+    # Act
+    with pytest.raises(ConfigError):
+        toolkit.rename_device("stub-1", "Living\nRoom")
+
+    # Assert
+    assert toolkit.list_devices()[0]["display_name"] is None
+    assert not [event for event in toolkit.container.audit.records() if event.action == "inventory.rename_device"]
+
+
 def test_the_cli_error_type_never_reaches_a_toolkit_caller(tmp_path: Path) -> None:
     """_invoke goes through the CLI's own step runners, which convert
     FleetError into click.ClickException so a terminal can print it. Any

@@ -154,6 +154,21 @@ The push succeeds, so every byte arrives and only the install fails. `AndroidQui
 
 Note `/data/local/tmp` is on the data partition, so a large APK consumes space `free_bytes(external_storage)` does not describe.
 
+## A Fire TV's name belongs to the Amazon account
+
+Where the name lives, read on hardware 2026-12-06: global `device_name`, secure `bluetooth_name` and
+the Bluetooth adapter on Fire OS 5 (`AFTS`); Fire OS 7 (`AFTKA`) adds global `wifi_p2p_device_name`.
+Discovery reads `device_name`, so the inventory `name` is whatever the box reports.
+
+**A rename over ADB does not survive a reboot.** All three settings accepted `settings put` and read
+back the new value; after one reboot of an `AFTKA` every one of them was the account's name again,
+with no ADB involvement. Renaming a Fire TV is done in the Amazon account (Manage Content and
+Devices, or the Alexa app). The box syncs it down, and the next scan picks it up. Do not ship a
+Fire TV rename that writes these settings: it would report success and revert at the next boot.
+
+Not yet verified: the Shield (Android TV 11), whose stock Settings app does let you rename the
+device locally.
+
 ## Power state: a sleeping box stays on the network
 
 After `KEYCODE_SLEEP`, ping, TCP/5555 and ADB all keep answering while `mWakefulness` reads `Asleep`. A ping-based or `device_tracker`-based trigger therefore **never transitions**, and an automation built on one looks correct and silently never fires. Read `mWakefulness` explicitly — `Toolkit.device_power` parses `dumpsys power | grep mWakefulness=` in `packs/android/actions.py`.
