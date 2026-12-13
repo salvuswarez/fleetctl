@@ -4,7 +4,7 @@ Plugin-based fleet management for home devices — Fire TV sticks, NVIDIA Shield
 
 **Pre-alpha.** Built in stages; nothing manages a real device yet. See `.claude/skills/build-stages/SKILL.md` for what is in scope right now, and refuse to build ahead of the current stage.
 
-See `.claude/` for the deep reference: agents (`core-kernel-specialist`, `pack-author`), skills (architecture, build stages, pack authoring, ADB device ops, Kodi app ops, live device runs), commands (`/gate`, `/stage`, `/pack-new`, `/ring-check`), and rules per ring. Full design rationale: `docs/architecture.md`.
+See `.claude/` for the deep reference: skills (architecture, build stages, pack authoring, ADB device ops, Kodi app ops, live device runs; the procedures `gate`, `stage`, `pack-new`, `ring-check`, with deterministic checks as scripts under each skill's `scripts/`) and rules per ring. There are no custom agents. Full design rationale: `docs/architecture.md`.
 
 ## Setup
 
@@ -22,7 +22,7 @@ uv run fleetctl --version
 | `packs/` | what a device *is* (`firetv`, `shield`, `linux_host`) | `core/` |
 | `apps/` | software *on* a device (`kodi`) | `core/` |
 
-**Dependencies point inward only.** `apps/` never imports `packs/` — it declares the capabilities it needs (`files.push`, `exec`, `state.restore`) and the engine resolves which pack provides them. That indirection is the entire reason one Kodi build can deploy to a Fire Stick and a Shield without either knowing the other exists. `/ring-check` verifies this.
+**Dependencies point inward only.** `apps/` never imports `packs/` — it declares the capabilities it needs (`files.push`, `exec`, `state.restore`) and the engine resolves which pack provides them. That indirection is the entire reason one Kodi build can deploy to a Fire Stick and a Shield without either knowing the other exists. The `ring-check` skill verifies this.
 
 ## Non-negotiables
 
@@ -41,7 +41,7 @@ uv run mypy                                   # strict; must stay clean
 uv run pytest --cov=src --cov-report=term-missing
 ```
 
-CI runs exactly this on Python 3.12 and 3.13. `/gate` does it and fixes what it finds.
+CI runs exactly this on Python 3.12 and 3.13. The `gate` skill does it and fixes what it finds.
 
 `tests/unit/test_architecture.py` carries the checks no formatter or type checker makes, so they
 fail the gate rather than a review: the inward-only ring rule, **absolute intra-package imports**
@@ -62,7 +62,7 @@ that owns it** and commit that:
 |---|---|
 | Hardware or vendor behaviour | the pack's `data/*.yml`, or `adb-device-ops` / `live-device-runs` skill |
 | A rule about where code goes | `.claude/rules/`, or the `fleetctl-architecture` skill |
-| A procedure with steps | a command (`/gate`, `/pack-new`) or a skill |
+| A procedure with steps | a skill (`gate`, `pack-new`); a script in its `scripts/` if the steps are deterministic |
 | A standing constraint on all work here | this file |
 | Stage scope and exit criteria | the `build-stages` skill |
 

@@ -140,3 +140,14 @@ to — the transport is already wrapped and correlation ids ride a `ContextVar`.
 - **Pack** — a registered plugin: device pack or app pack.
 - **Step** — one registered unit of work with an id, params schema, required capabilities, and effect class.
 - **Workflow** — an ordered set of steps with targeting, defined in YAML.
+
+## Reporting work in this repo
+
+Whatever the task, a report on fleetctl code:
+
+- cites `file:line` for every claim about existing code;
+- names the stage (S0–S8) a proposed change belongs to, and says plainly if it builds ahead;
+- names the second adapter of any new abstraction, or says there isn't one and why;
+- names the effect class of every step added or touched;
+- says, for any device behaviour, whether it was verified on hardware or inferred;
+- flags anything in a pack or app change that would need a `core/` edit — that is a seam problem.
