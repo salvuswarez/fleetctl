@@ -155,8 +155,8 @@ def test_the_scan_workflow_ships_by_default() -> None:
 
     # Assert
     assert "fleet-scan" in shipped
-    # A scan learns what a device is, then what its display calibration is.
-    assert [step.use for step in shipped["fleet-scan"].steps] == ["fleet.scan", "kodi.read_display"]
+    # Core names no app: the Kodi display read is added by the kodi app's own fleet-scan.
+    assert [step.use for step in shipped["fleet-scan"].steps] == ["fleet.scan"]
     assert shipped["fleet-scan"].steps[0].params["subnet"]
 
 

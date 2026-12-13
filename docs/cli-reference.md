@@ -101,7 +101,7 @@ Every shipped workflow plus any user-defined ones in `config/workflows/`. Shippe
 
 | Name | Steps | What it does |
 |---|---|---|
-| `fleet-scan` | 1 | Sweep the configured subnet and merge results. Default subnet is set in the workflow; override with `--set subnet=...` on `workflow run`. |
+| `fleet-scan` | 2 | Sweep the configured subnet and merge results, then read display calibration from `kodi`-tagged devices. Core ships the scan step; the kodi app's copy adds the display read and shadows it. Default subnet is set in the workflow; override with `--set subnet=...` on `workflow run`. |
 | `fleet-maintenance` | 2 | Debloat, apply performance settings, trim caches across every tagged device. Touches no Kodi profile. |
 | `kodi-check` | 2 | Read-only health sweep — device facts, free space, whether a newer stable Kodi exists. Needs no approval under any policy. |
 | `kodi-capture-gold` | 2 | Capture the `gold`-tagged device's live profile and rebuild from it. Nothing deployed. |
