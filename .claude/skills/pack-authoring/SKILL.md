@@ -21,64 +21,85 @@ A pack is a registered plugin. Adding one should require **zero changes in `core
 
 ```
 packs/<id>/
-├── __init__.py        # @device_pack registration
-├── probe.py           # DeviceProbe — claim a host or return None
-├── actions.py         # steps, each with effect class + params schema
+├── __init__.py        # module docstring only — no re-exports, no __all__
+├── pack.py            # class <Id>Pack: attributes, probe, steps, and the step bodies
 └── data/
     ├── bloat.yml      # package lists — data, never Python constants
     └── quirks.yml     # vendor workarounds this device needs
 ```
 
+There is no registration decorator, no `probe.py` and no `actions.py` in a vendor pack. Shared
+behaviour lives in the base it composes (`packs/android/actions.py`, `packs/posix/actions.py`). An app
+pack is `apps/<id>/pack.py` exposing `<Id>App`, split by concern only when it earns it (`apps/kodi/`).
+See `packs/shield/pack.py` as the reference.
+
 ## Registration
 
+A pack satisfies the `DevicePack` protocol in `core/registry.py` structurally — no base class:
+
 ```python
-@device_pack(
-    id="firetv",
-    transport="adb",
-    capabilities={"reach", "facts", "exec", "files", "apps", "settings", "power", "state", "cleanup"},
-    probe_priority=10,          # lower runs first; generic_net claims last
-    data_dir="data",
-)
-class FireTvPack:
-    ...
+class ShieldPack:
+    id = "shield"
+    platform = "android"
+    capabilities: frozenset[Capability] = frozenset({Capability.REACH, Capability.EXEC, ...})
+    probe_priority = 10                      # lower probes first; ties sort by id
+    discovery_ports: tuple[int, ...] = (ADB_PORT,)
+    app_profiles: Mapping[str, str] = {"kodi": "shield"}   # empty = every app's default
+
+    def probe(self, runner: CommandRunner) -> dict[str, str] | None: ...
+    def steps(self) -> list[RegisteredStep]: ...
 ```
 
 ```toml
 [project.entry-points."fleetctl.packs"]
-firetv = "fleetctl.packs.firetv:FireTvPack"
+shield = "fleetctl.packs.shield.pack:ShieldPack"
 ```
+
+Then `uv sync` so the entry point is discoverable. An app pack registers under
+`"fleetctl.apps"` (`kodi = "fleetctl.apps.kodi.pack:KodiApp"`) and needs only `id` and `steps()`. A
+shared base (`android`, `posix`) gets **no** entry point.
 
 ## Probes
 
 ```python
-def probe(self, host: ProbeContext) -> DeviceIdentity | None:
-    manufacturer = host.exec_ok("getprop ro.product.manufacturer")
-    if "Amazon" not in manufacturer:
-        return None                       # not mine — let the next pack try
-    return DeviceIdentity(type="firetv", model=..., serial=...)
+def probe(self, runner: CommandRunner) -> dict[str, str] | None:
+    facts = actions.read_facts(runner)
+    if not facts.get("model"):
+        return None                          # not a device we can read
+    if "nvidia" not in facts.get("manufacturer", "").lower():
+        return None                          # not mine — let the next pack try
+    return {**facts, "type": PACK_ID}
 ```
 
-Rules: return `None` (never a partial identity) when unrecognized; depend on `CommandRunner` only, not the full `Transport`; never raise on an unresponsive host — a subnet sweep hits mostly non-devices.
+Rules: return `None` (never partial facts) when unrecognized; depend on `CommandRunner` only, not the
+full `Transport`; never raise on an unresponsive host — a subnet sweep hits mostly non-devices. When
+two packs could claim one host, priority alone is not enough: the more general pack declines
+explicitly (`linux_host` keeps `DECLINED_DISTRIBUTIONS = {"steamos"}` so `steamdeck` claims it).
 
 ## Steps
 
 ```python
-@step(
-    id="firetv.maintain",
-    summary="Disable bloatware, trim caches, and disable telemetry.",
-    params=MaintainParams,                 # Pydantic model → CLI/HA/MCP schemas
-    requires={"exec", "apps", "cleanup"},
-    effect=Effect.DESTRUCTIVE,
+MAINTAIN = StepSpec(
+    id="shield.maintain",
+    summary="Disable configured packages and trim caches on an NVIDIA Shield.",
+    effect=Effect.DESTRUCTIVE,               # default is MUTATING — always state it
+    requires=frozenset({Capability.EXEC, Capability.APPS, Capability.CLEANUP}),
+    scope="device",                          # device | fleet | transform: selects the context
 )
-def maintain(ctx: StepContext, params: MaintainParams) -> str:
-    ...
+
+def steps(self) -> list[RegisteredStep]:
+    return [RegisteredStep(spec=MAINTAIN, run=self.maintain, provider=PACK_ID)]
+
+def maintain(self, context: DeviceStepContext) -> StepResult: ...
 ```
 
-One registration yields a Click command, an HA service schema, an MCP tool, and an HTTP route. Never hand-write those surfaces.
+A registered step shows up in `fleetctl steps` and runs through the agent toolkit's generic
+`run_step` (which the MCP server exposes), with policy keyed off `effect`. Do not hand-write a
+per-step CLI command or MCP tool.
 
 ## Composition, not inheritance
 
-`firetv` and `shield` both compose `packs/android`'s `AndroidActions`. Neither subclasses the other, and neither subclasses a base pack.
+`firetv` and `shield` both compose `packs/android` (its `actions`, `devicesteps`, `AndroidAppManager`, `AndroidQuirks`). Neither subclasses the other, and neither subclasses a base pack.
 
 The reason is concrete: `pm disable-user` silently no-ops on Fire OS 5.x, and toybox `tar -z` truncates archives on that build. Those are **Amazon's bugs**, not Android's. Inheritance would hand them to the Shield along with a two-step tar that costs real time on a large profile.
 
@@ -90,7 +111,8 @@ The reason is concrete: `pm disable-user` silently no-ops on Fire OS 5.x, and to
 - [ ] Vendor quirks scoped to this pack
 - [ ] Probe returns `None` cleanly for foreign hosts
 - [ ] No import of `core/` internals — only its public protocols
-- [ ] No import of another pack (except `packs/android` as a composed collaborator)
+- [ ] No import of another pack except the one shared base it composes (`packs/android` or `packs/posix`)
+- [ ] Entry point registered in `pyproject.toml` and `uv sync` run; none for a shared base
 - [ ] Tests run against `FakeTransport` with canned command output
 - [ ] Docs state what was verified on real hardware vs. inferred
 
@@ -132,4 +154,4 @@ That is the only thing that catches any of the above.
 | Shield inherits a Fire OS workaround | subclassed a vendor pack | compose `packs/android` instead |
 | A second vendor needs a code change | package list hardcoded | move it to `data/*.yml` |
 | Scan drops a real device | probe raised instead of returning `None` | swallow transport errors in the probe |
-| Two packs claim one host | probe priorities unset or equal | set `probe_priority` explicitly |
+| Two packs claim one host | the general pack relies on ordering | make it decline explicitly; set `probe_priority` too |

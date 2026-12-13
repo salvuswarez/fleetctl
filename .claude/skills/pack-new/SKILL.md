@@ -1,11 +1,12 @@
 ---
-description: Scaffold a new device pack or app pack, wired to the right shared base and registered as an entry point.
-argument-hint: "<device|app> <id>   (e.g. `device shield`)"
+name: pack-new
+description: Scaffold a new fleetctl device pack or app pack, composed on the right shared base and registered as an entry point. Use when adding a device type or an application to fleetctl.
+argument-hint: "<device|app> <id>   (e.g. device shield)"
 ---
 
 Scaffold a new device pack or app pack. Argument: `$ARGUMENTS` is `<device|app> <id>` (e.g. `device shield`).
 
-1. **Check scope.** Confirm the pack is in scope for the current stage (`build-stages` skill) — refuse if it is building ahead. S8 is in progress and only its SSH slice has landed.
+1. **Check scope.** Confirm the pack is in scope for the current stage (`build-stages` skill) — refuse if it is building ahead.
 2. **Pick the shared base.** A device pack composes exactly one:
    - `packs/android` — anything reached over ADB (Fire OS, Android TV)
    - `packs/posix` — anything reached over SSH (Linux hosts, SteamOS handhelds)
@@ -30,7 +31,7 @@ Scaffold a new device pack or app pack. Argument: `$ARGUMENTS` is `<device|app> 
 6. **Declare capabilities honestly** and give every step an explicit effect class — `READ` / `MUTATING` / `DESTRUCTIVE`. Under-declare rather than over-declare. A mislabelled destructive step bypasses the policy layer entirely.
 7. **Put the data in `data/*.yml`.** Package lists, prune paths and quirks are never Python constants. If supporting a second vendor would require editing Python, it is in the wrong place. No real IPs, MACs, hostnames, or serials — this repo ships publicly.
 8. **Add tests** under `tests/unit/packs/test_<id>.py` (or `tests/unit/apps/`), against `FakeTransport` with canned command output. No test touches real hardware or a real network.
-9. **Run `/gate`**, then `uv run pytest tests/unit/test_architecture.py` specifically — it asserts the ring rule, the sibling-import rule, and the shared-base-has-no-entry-point rule.
+9. **Run the `gate` skill**, then `uv run pytest tests/unit/test_architecture.py` specifically — it asserts the ring rule, the sibling-import rule, and the shared-base-has-no-entry-point rule.
 10. **Report what is verified vs inferred.** Say plainly whether the pack has been run against real hardware. `linux_host` is the cautionary example: registered, tested with fakes, never run against a plain Linux box.
 
 Use the `pack-authoring` skill for the full template and checklist, `adb-device-ops` for Android hardware behaviour, and `live-device-runs` when you are ready to try it against a real device.
