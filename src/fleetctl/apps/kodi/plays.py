@@ -18,9 +18,19 @@ an item that was started and not finished, and only type-1 bookmarks. The
 same columns exist in Kodi's SQLite schema of the same version, so one store
 serves both, differing only in placeholder style.
 
-Only rows under a `plugin://` path are read or written. Library rows are the
-addon's business (see `watched.py`), and their `idFile`s are referenced by
-library tables this module must never have to keep consistent.
+Only rows under a `plugin://` path are written. Library rows are the addon's
+business (see `watched.py`), and their `idFile`s are referenced by library
+tables this module must never have to keep consistent.
+
+A play is only matched by its exact URL, and a device without a library shows
+ticks only through the URLs its menus use — TMDbHelper's. So home's watched
+state is also *translated* into TMDbHelper play rows for a pull: library
+episodes and movies by their TMDb ids, and Umbrella plays by the ids in their
+own URL. Without that, an episode watched from the library or through Umbrella
+reaches such a device and draws nothing (seen 2026-12-16: an episode ticked
+at home from the library was absent on the travelling device). Umbrella URLs also embed a
+metadata blob that changes between listings, so one episode collects several
+rows at home; the translation collapses them onto the one stable URL.
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from urllib.parse import parse_qs, urlsplit
 
 from fleetctl.core.errors import FleetError
 
@@ -40,6 +51,11 @@ VIDEO_DB_DIR = "userdata/Database"
 # are per-device navigation, not watched state, and are left alone.
 _RESUME = 1
 
+# TMDbHelper's play URLs, as found in the home database: what its menus give
+# each item as a path, and so the URL Kodi looks a tick up by.
+TMDBHELPER_ROOT = "plugin://plugin.video.themoviedb.helper/"
+_UMBRELLA_ROOT = "plugin://plugin.video.umbrella/"
+
 _VIDEO_DB = re.compile(r"^(MyVideos(\d+))\.db$")
 
 _READ = (
@@ -48,6 +64,24 @@ _READ = (
     "FROM files f JOIN path p ON p.idPath = f.idPath "
     "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1 "
     "WHERE p.strPath LIKE 'plugin://%' AND (f.playCount > 0 OR b.idBookmark IS NOT NULL)"
+)
+
+
+# Library items watched or part-watched, with the TMDb id TMDbHelper keys them by.
+# An episode's id is its show's; Kodi keeps season and episode as text.
+_LIBRARY_EPISODES = (
+    "SELECT u.value, e.c12, e.c13, f.playCount, f.lastPlayed, b.timeInSeconds, b.totalTimeInSeconds, b.player, b.playerState "
+    "FROM episode e JOIN files f ON f.idFile = e.idFile "
+    "JOIN uniqueid u ON u.media_id = e.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb' "
+    "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1 "
+    "WHERE f.playCount > 0 OR b.idBookmark IS NOT NULL"
+)
+_LIBRARY_MOVIES = (
+    "SELECT u.value, NULL, NULL, f.playCount, f.lastPlayed, b.timeInSeconds, b.totalTimeInSeconds, b.player, b.playerState "
+    "FROM movie m JOIN files f ON f.idFile = m.idFile "
+    "JOIN uniqueid u ON u.media_id = m.idMovie AND u.media_type = 'movie' AND u.type = 'tmdb' "
+    "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1 "
+    "WHERE f.playCount > 0 OR b.idBookmark IS NOT NULL"
 )
 
 
@@ -88,6 +122,45 @@ PlayKey = tuple[str, str]
 Plays = dict[PlayKey, PluginPlay]
 
 
+def tmdbhelper_key(tmdb_id: int, season: int | None = None, episode: int | None = None) -> PlayKey:
+    """RETURNS: PlayKey: TMDbHelper's play URL for a movie, or for an episode when `season` and `episode` are given."""
+    if season is None or episode is None:
+        return (TMDBHELPER_ROOT, f"{TMDBHELPER_ROOT}?info=play&tmdb_type=movie&tmdb_id={tmdb_id}")
+    return (TMDBHELPER_ROOT, f"{TMDBHELPER_ROOT}?info=play&tmdb_type=tv&tmdb_id={tmdb_id}&season={season}&episode={episode}")
+
+
+def umbrella_as_tmdbhelper(plays: Plays) -> Plays:
+    """Re-key Umbrella plays onto TMDbHelper's URL for the same item.
+
+    Umbrella's URL carries the item's TMDb id (the show's, for an episode)
+    and, for an episode, its season and episode. A URL without a numeric
+    TMDb id is skipped: there is nothing to key it by.
+
+    **PARAMETERS:**
+        `plays` (Plays): Any plays; only those under Umbrella's root are read.  <br>
+
+    **RETURNS:**
+        `Plays`: One TMDbHelper row per item, the newest where Umbrella holds several.  <br>
+    """
+    translated: list[Plays] = []
+    for (path, filename), play in plays.items():
+        if path != _UMBRELLA_ROOT:
+            continue
+        query = parse_qs(urlsplit(filename).query)
+        tmdb, season, episode = (_number(query, name) for name in ("tmdb", "season", "episode"))
+        if tmdb is not None:
+            translated.append({tmdbhelper_key(tmdb, season, episode): play})
+    return newest(*translated)
+
+
+def newest(*sources: Plays) -> Plays:
+    """RETURNS: Plays: Every key in any source, holding the row last played. On a tie the earlier source's row stays."""
+    merged: Plays = {}
+    for source in sources:
+        merged.update({key: play for key, play in source.items() if key not in merged or play.last_played > merged[key].last_played})
+    return merged
+
+
 def newer_plays(source: Plays, target: Plays) -> Plays:
     """Pick the rows `target` must take from `source`.
 
@@ -112,6 +185,9 @@ class PlayStore(Protocol):
 
     def read(self) -> Plays:
         """RETURNS: Plays: Every played or part-played `plugin://` row."""
+
+    def read_library_as_tmdbhelper(self) -> Plays:
+        """RETURNS: Plays: Watched or part-watched library episodes and movies, keyed by TMDbHelper's play URL for each."""
 
     def upsert(self, changes: Plays) -> None:
         """Write `changes` in one transaction.
@@ -153,6 +229,24 @@ class KodiPlayStore:
             resume = None if seconds is None else Resume(float(seconds), float(total or 0), str(player or ""), str(state or ""))
             plays[(str(path), str(filename))] = PluginPlay(int(count or 0), str(last_played or ""), resume)
         return plays
+
+    def read_library_as_tmdbhelper(self) -> Plays:
+        """Library items watched or part-watched, keyed as TMDbHelper would play them.
+
+        An item whose show or movie has no TMDb id in `uniqueid` is skipped:
+        TMDbHelper could not have listed it either.
+
+        **RETURNS:**
+            `Plays`: One row per item, the newest where the library holds a duplicate.  <br>
+        """
+        rows: list[Plays] = []
+        for tmdb, season, episode, count, last_played, seconds, total, player, state in self._fetch(_LIBRARY_EPISODES) + self._fetch(_LIBRARY_MOVIES):
+            tmdb_id, season_no, episode_no = _int_or_none(tmdb), _int_or_none(season), _int_or_none(episode)
+            if tmdb_id is None or (season is not None and (season_no is None or episode_no is None)):
+                continue
+            resume = None if seconds is None else Resume(float(seconds), float(total or 0), str(player or ""), str(state or ""))
+            rows.append({tmdbhelper_key(tmdb_id, season_no, episode_no): PluginPlay(int(count or 0), str(last_played or ""), resume)})
+        return newest(*rows)
 
     def upsert(self, changes: Plays) -> None:
         """Write `changes` in one transaction, rolled back whole on failure.
@@ -268,3 +362,17 @@ def video_database(listing: str) -> str | None:
     """
     found = [(int(match.group(2)), match.group(1)) for line in listing.splitlines() if (match := _VIDEO_DB.match(line.strip()))]
     return max(found)[1] if found else None
+
+
+def _number(query: dict[str, list[str]], name: str) -> int | None:
+    """RETURNS: int | None: A query parameter as an int, or ``None`` when absent or not a number (Umbrella writes ``None``)."""
+    values = query.get(name)
+    return _int_or_none(values[0]) if values else None
+
+
+def _int_or_none(value: Any) -> int | None:
+    """RETURNS: int | None: `value` as an int, or ``None`` when it is not one."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None

@@ -80,6 +80,10 @@ KODI_VIDEO_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files (idFile INTEGER PRIMARY KEY, idPath INTEGER, strFilename TEXT, playCount INTEGER, lastPlayed TEXT, dateAdded TEXT)",
     "CREATE TABLE IF NOT EXISTS bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds DOUBLE, totalTimeInSeconds DOUBLE, "
     "thumbNailImage TEXT, player TEXT, playerState TEXT, type INTEGER)",
+    # Library tables, cut to the columns the TMDbHelper translation reads.
+    "CREATE TABLE IF NOT EXISTS episode (idEpisode INTEGER PRIMARY KEY, idFile INTEGER, c00 TEXT, c12 VARCHAR(24), c13 VARCHAR(24), idShow INTEGER)",
+    "CREATE TABLE IF NOT EXISTS movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER, c00 TEXT)",
+    "CREATE TABLE IF NOT EXISTS uniqueid (uniqueid_id INTEGER PRIMARY KEY, media_id INTEGER, media_type TEXT, value TEXT, type TEXT)",
 )
 
 

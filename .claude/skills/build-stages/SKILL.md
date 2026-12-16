@@ -105,11 +105,19 @@ device's own Kodi version, refusing when home has none of that name.
   in `MyVideos131.files` as `plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=tv&tmdb_id=…&season=…&episode=…`.
   That is why plugin plays were added.
 - Live `MyVideos131` held ~1,040 plugin plays against 843 addon rows.
+- Plugin-play sync then ticked "12 12 12" on the Deck (a straight TMDbHelper
+  play), but not Bad Monkey S2E1–2: ticked on the Shield from the **library**,
+  and S2E2's only plugin rows were Umbrella URLs (two of them, the metadata blob
+  having drifted between plays). A device with no library ticks an item only
+  through TMDbHelper's play URL, so **a pull also re-keys home's watched library
+  episodes and movies (by TMDb id from `uniqueid`) and its Umbrella plays (by the
+  ids in the URL) onto TMDbHelper's URL**. On the live database that took the
+  TMDbHelper rows offered from 410 to 1,515. A later push sends those rows home
+  too, which is harmless: they only add ticks to home's TMDbHelper menus.
 
-**Unverified until a live run:** that the Deck draws a watched tick for a
-pulled TMDbHelper play. Umbrella's play URLs embed a metadata blob (plot,
-ratings, vote counts) that can change between listings; Kodi matches the exact
-URL, so some Umbrella plays may not light up — the same loss home already has.
+**Unverified until a live run:** that the Deck ticks a *movie* from a
+re-keyed row (the movie URL shape is read off the home database, but only an
+episode has been seen to tick).
 
 ## Six decisions that were open before S1 — five now settled
 

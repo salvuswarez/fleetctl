@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import posixpath
+import sqlite3
 from pathlib import Path
 from typing import Any, Callable
 
@@ -369,3 +370,26 @@ def test_push_sends_the_devices_plugin_plays_home(
     assert _plays(home_videos) == {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY, (PLAY_ROOT, EPISODE_URL): TRIP_PLAY}
     assert result.facts == {"movies": 0, "episodes": 0, "plays": 2}
     assert context.apps.stopped == []
+
+
+def test_pull_offers_a_home_library_episode_under_the_url_the_device_menus_use(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    """Watched from the library at home, the episode must still tick on a device with no library."""
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    connection = sqlite3.connect(home_videos)
+    connection.execute("INSERT INTO path (idPath, strPath) VALUES (1, 'smb://192.168.1.50/TV/')")
+    connection.execute("INSERT INTO files (idFile, idPath, strFilename, playCount, lastPlayed) VALUES (1, 1, 'S02E01.strm', 1, '2026-12-14 15:52:30')")
+    connection.execute("INSERT INTO episode (idFile, c12, c13, idShow) VALUES (1, '2', '1', 56)")
+    connection.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (56, 'tvshow', '1000', 'tmdb')")
+    connection.commit()
+    connection.close()
+    transport = FileTransport(responses=VIDEO_SCRIPT, files={VIDEO: video_bytes(tmp_path / "seed-videos.db", {})})
+
+    # Act
+    WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    received = _plays(tmp_path / "check.db", transport.files[VIDEO])
+    assert received == {(PLAY_ROOT, PLAY_ROOT + "?info=play&tmdb_type=tv&tmdb_id=1000&season=2&episode=1"): PluginPlay(1, "2026-12-14 15:52:30")}
