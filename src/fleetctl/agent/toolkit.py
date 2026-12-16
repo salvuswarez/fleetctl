@@ -147,6 +147,53 @@ class Toolkit:
 
         return {"device": device_id, "reachable": bool(state), "state": state, "awake": state == "awake", "busy": False}
 
+    def device_vitals(self, device_id: str) -> dict[str, Any]:
+        """Read a handheld's battery, temperature and storage, without recording an operation.
+
+        The polled counterpart of a pack's check step, for the same reason
+        `device_power` is: a sensor polls, and a polled read routed through
+        `run_step` becomes an operation per poll. Optional on the pack
+        protocol (`vitals`); a pack without it reports nothing.
+
+        Never raises for an unreachable device. A handheld is asleep or away
+        more often than not, and a poller needs that as a value.
+
+        **PARAMETERS:**
+            `device_id` (str): Inventory id.  <br>
+
+        **RETURNS:**
+            `dict[str, Any]`: `device`, `reachable`, `busy`, and `vitals` (the facts the device answered, string-valued). `reachable` is true only when the device answered at least one fact.  <br>
+        """
+        answer: dict[str, Any] = {"device": device_id, "reachable": False, "busy": False, "vitals": {}}
+
+        device = self.container.inventory.get(device_id)
+        if device is None or not device.type:
+            return answer
+        try:
+            pack = self.container.registry.device_pack(device.type)
+        except FleetError:
+            return answer
+        read = getattr(pack, "vitals", None)
+        if read is None:
+            return answer
+
+        transport = None
+        try:
+            transport = self.container.transport_for(device, wait=False)
+            vitals = {str(key): str(value) for key, value in dict(read(transport) or {}).items()}
+        except DeviceBusyError:
+            LOGGER.debug("Skipped vitals read for %s: an operation holds the device", device_id)
+            return {**answer, "busy": True}
+        except (FleetError, OSError):
+            LOGGER.debug("Could not read vitals for %s", device_id, exc_info=True)
+            return answer
+        finally:
+            if transport is not None:
+                with suppress(Exception):
+                    transport.close()
+
+        return {"device": device_id, "reachable": bool(vitals), "busy": False, "vitals": vitals}
+
     def list_steps(self) -> list[dict[str, Any]]:
         """RETURNS: list[dict[str, Any]]: Registered steps, with the effect class that decides how they are gated."""
         return [

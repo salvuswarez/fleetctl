@@ -174,8 +174,26 @@ class SteamDeckPack:
 
     def _handheld_health(self, context: DeviceStepContext) -> dict[str, str]:
         """RETURNS: dict[str, str]: Battery, temperature and SD card facts, as enabled in `data/health.yml` or the device's `health` config. These are what a desktop health check has no reason to ask and a handheld does."""
-        recipe = context.config.get("health") or self._data("health")
-        runner = context.transport
+        return self._read_vitals(context.transport, context.config.get("health") or self._data("health"))
+
+    def vitals(self, transport: CommandRunner) -> dict[str, str]:
+        """Read battery, temperature and SD card state, for something that polls.
+
+        The same reads as `steamdeck.check`, without the identity and uptime
+        round trips and without being a step: a polled read routed through a
+        step records an operation per poll. Optional on the pack protocol,
+        like `power_state` on the Android packs.
+
+        **PARAMETERS:**
+            `transport` (CommandRunner): A connected transport to the Deck.  <br>
+
+        **RETURNS:**
+            `dict[str, str]`: Whatever of the handheld facts the Deck answered. Empty when it answered none.  <br>
+        """
+        return self._read_vitals(transport, self._data("health"))
+
+    def _read_vitals(self, runner: CommandRunner, recipe: Mapping[str, Any]) -> dict[str, str]:
+        """RETURNS: dict[str, str]: The handheld facts `recipe` enables, read with READ-only commands."""
         facts: dict[str, str] = {}
         if recipe.get("battery"):
             facts.update(actions.battery(runner))
