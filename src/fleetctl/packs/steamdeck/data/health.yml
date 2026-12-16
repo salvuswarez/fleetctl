@@ -1,0 +1,20 @@
+# What `steamdeck.check` reads beyond identity, uptime and free space.
+#
+# VERIFICATION STATUS: NOT YET READ OFF A DECK. The battery and thermal reads
+# use the kernel's documented sysfs ABI (`/sys/class/power_supply`,
+# `/sys/class/thermal`), which SteamOS's kernel exposes like any other — but
+# which battery fields Valve's fuel gauge populates (`charge_*` or
+# `energy_*`, whether `cycle_count` is present) is unmeasured. A field the
+# device does not populate is simply absent from the report, never guessed.
+# Replace this note with the date and SteamOS version once a live run
+# confirms it.
+
+# Where the desktop automounter puts the microSD card. The mount point below
+# this is named after the card's volume label. The prefix is taken from the
+# Kodi Deck profile's library paths, which were read off a real Deck build.
+removable_media_root: /run/media
+
+# Report the battery, the hottest thermal zone, and the SD card.
+battery: true
+temperature: true
+removable_storage: true

@@ -162,3 +162,120 @@ def test_remove_paths_quotes_what_it_deletes() -> None:
 
     # Assert
     assert transport.commands() == ["rm -rf '/tmp/two words'"]
+
+
+# The battery and storage reads below are canned from the kernel's sysfs ABI
+# and GNU `df -P`'s documented layout, not read off a particular host.
+def _battery_output(**fields: str) -> str:
+    names = ("capacity", "status", "cycle_count", "charge_full", "charge_full_design", "energy_full", "energy_full_design")
+    return "\n".join(f"{name}={fields.get(name, '')}" for name in names)
+
+
+def _battery_transport(output: str) -> FakeTransport:
+    return FakeTransport(responses={actions._READ_BATTERY: output})
+
+
+def test_battery_reports_charge_state_cycles_and_wear() -> None:
+    # Arrange
+    transport = _battery_transport(_battery_output(capacity="81", status="Discharging", cycle_count="212", charge_full="4600000", charge_full_design="5313000"))
+
+    # Act
+    facts = actions.battery(transport)
+
+    # Assert
+    assert facts == {"battery_percent": "81", "battery_status": "Discharging", "battery_cycles": "212", "battery_health_percent": "87"}
+
+
+def test_battery_wear_falls_back_to_energy_when_the_gauge_reports_no_charge() -> None:
+    """Fuel-gauge drivers report one pair or the other, never reliably both."""
+    # Arrange
+    transport = _battery_transport(_battery_output(capacity="50", energy_full="40000000", energy_full_design="50000000"))
+
+    # Act
+    facts = actions.battery(transport)
+
+    # Assert
+    assert facts["battery_health_percent"] == "80"
+
+
+def test_battery_omits_what_the_supply_does_not_populate() -> None:
+    """An absent fact means unknown. A zero design capacity must not divide."""
+    # Arrange
+    transport = _battery_transport(_battery_output(capacity="64", charge_full="4600000", charge_full_design="0"))
+
+    # Act
+    facts = actions.battery(transport)
+
+    # Assert
+    assert facts == {"battery_percent": "64"}
+
+
+def test_battery_reports_nothing_for_a_host_without_one() -> None:
+    # Act / Assert
+    assert actions.battery(_battery_transport("")) == {}
+
+
+def test_battery_read_declares_itself_read_only() -> None:
+    # Arrange
+    transport = _battery_transport(_battery_output(capacity="10"))
+
+    # Act
+    actions.battery(transport)
+
+    # Assert
+    assert [call.effect for call in transport.calls] == [Effect.READ]
+
+
+def test_max_temperature_reports_the_hottest_zone_in_whole_degrees() -> None:
+    # Arrange
+    transport = FakeTransport(responses={actions._READ_TEMPERATURES: "45000\n61875\n38000"})
+
+    # Act / Assert
+    assert actions.max_temperature_c(transport) == "61"
+
+
+def test_max_temperature_is_empty_when_no_zone_answers() -> None:
+    # Act / Assert
+    assert actions.max_temperature_c(FakeTransport()) == ""
+
+
+DF_HEADER = "Filesystem     1024-blocks      Used Available Capacity Mounted on"
+
+
+def test_removable_storage_finds_a_card_whose_label_has_a_space() -> None:
+    # Arrange
+    transport = FakeTransport(
+        responses={
+            "df -kP": "\n".join(
+                [
+                    DF_HEADER,
+                    "/dev/nvme0n1p8   984009868 615398940 368594544      63% /home",
+                    "/dev/mmcblk0p1   488280064 102400000 385880064      21% /run/media/deck/Game Card",
+                ]
+            )
+        }
+    )
+
+    # Act
+    facts = actions.removable_storage(transport, "/run/media")
+
+    # Assert
+    assert facts == {"removable_mount": "/run/media/deck/Game Card", "removable_free_mb": "376836"}
+
+
+def test_removable_storage_distinguishes_no_card_from_no_answer() -> None:
+    """`none` is a fact; an absent key means `df` never answered."""
+    # Arrange
+    no_card = FakeTransport(responses={"df -kP": f"{DF_HEADER}\n/dev/nvme0n1p8 984009868 615398940 368594544 63% /home"})
+
+    # Act / Assert
+    assert actions.removable_storage(no_card, "/run/media") == {"removable_mount": "none"}
+    assert actions.removable_storage(FakeTransport(), "/run/media") == {}
+
+
+def test_removable_storage_does_not_match_a_sibling_of_the_mount_root() -> None:
+    # Arrange
+    transport = FakeTransport(responses={"df -kP": f"{DF_HEADER}\n/dev/sdb1 1000 10 990 1% /run/media-other/stick"})
+
+    # Act / Assert
+    assert actions.removable_storage(transport, "/run/media") == {"removable_mount": "none"}

@@ -169,3 +169,91 @@ def health(runner: CommandRunner, *, storage_path: str = "/") -> dict[str, str]:
         if len(columns) >= 3 and columns[-3].isdigit():
             facts["free_mb"] = str(int(columns[-3]) // 1024)
     return facts
+
+
+# One round trip for the whole battery. Walks the power-supply class rather
+# than naming `BAT0`/`BAT1`, because which index a battery gets is up to the
+# firmware and differs between hardware revisions. Every field is read with
+# errors silenced: a supply that lacks one (many omit `cycle_count`) prints an
+# empty value instead of failing the whole read.
+_BATTERY_FIELDS = (
+    "capacity",
+    "status",
+    "cycle_count",
+    "charge_full",
+    "charge_full_design",
+    "energy_full",
+    "energy_full_design",
+)
+_READ_BATTERY = (
+    "for d in /sys/class/power_supply/*; do "
+    '[ "$(cat "$d/type" 2>/dev/null)" = Battery ] || continue; '
+    f"for f in {' '.join(_BATTERY_FIELDS)}; do "
+    'printf "%s=%s\\n" "$f" "$(cat "$d/$f" 2>/dev/null)"; done; break; done'
+)
+
+_READ_TEMPERATURES = "cat /sys/class/thermal/thermal_zone*/temp"
+
+
+def battery(runner: CommandRunner) -> dict[str, str]:
+    """Read the first battery's charge, state and wear from sysfs.
+
+    Wear is the ratio of what the cell holds now to what it held new. The
+    kernel reports that pair as `charge_*` (µAh) or `energy_*` (µWh) depending
+    on the fuel gauge's driver, so both are tried. A ratio across the two
+    units would be meaningless, so the pair is never mixed.
+
+    **PARAMETERS:**
+        `runner` (CommandRunner): Connection to the host.  <br>
+
+    **RETURNS:**
+        `dict[str, str]`: Any of `battery_percent`, `battery_status`, `battery_cycles`, `battery_health_percent`. Empty when the host has no battery or did not answer.  <br>
+    """
+    # The loop prints `key=value` lines, which is os-release's grammar.
+    raw = parse_os_release(runner.exec_ok(_READ_BATTERY, effect=Effect.READ))
+    facts: dict[str, str] = {}
+    if raw.get("capacity", "").isdigit():
+        facts["battery_percent"] = raw["capacity"]
+    if raw.get("status"):
+        facts["battery_status"] = raw["status"]
+    if raw.get("cycle_count", "").isdigit():
+        facts["battery_cycles"] = raw["cycle_count"]
+    for unit in ("charge", "energy"):
+        full, design = raw.get(f"{unit}_full", ""), raw.get(f"{unit}_full_design", "")
+        if full.isdigit() and design.isdigit() and int(design) > 0:
+            facts["battery_health_percent"] = f"{int(full) * 100 / int(design):.0f}"
+            break
+    return facts
+
+
+def max_temperature_c(runner: CommandRunner) -> str:
+    """RETURNS: str: The hottest thermal zone in whole °C, or ``""`` when none answered. Zones report millidegrees; which zone is the APU varies by board, so the maximum is the one worth alerting on."""
+    readings = [int(line) for line in runner.exec_ok(_READ_TEMPERATURES, effect=Effect.READ).split() if line.lstrip("-").isdigit()]
+    return str(max(readings) // 1000) if readings else ""
+
+
+def removable_storage(runner: CommandRunner, mount_root: str) -> dict[str, str]:
+    """Report the first removable volume mounted under `mount_root`.
+
+    Reads `df -kP` rather than probing one path: the mount point is named
+    after the card's volume label, which nothing here can know in advance.
+    `-P` fixes the column layout and stops long device names wrapping a row.
+
+    **PARAMETERS:**
+        `runner` (CommandRunner): Connection to the host.  <br>
+        `mount_root` (str): Directory the desktop automounter mounts removable media under.  <br>
+
+    **RETURNS:**
+        `dict[str, str]`: `removable_mount` and `removable_free_mb` for a mounted volume; `removable_mount` of ``none`` when `df` answered and nothing is mounted there; empty when `df` did not answer, which is not the same as no card.  <br>
+    """
+    lines = runner.exec_ok("df -kP", effect=Effect.READ).splitlines()
+    if len(lines) < 2:
+        return {}
+    prefix = mount_root.rstrip("/") + "/"
+    for line in lines[1:]:
+        # Six columns; the last is the mount point and may contain spaces
+        # when the card's label does.
+        columns = line.split(None, 5)
+        if len(columns) == 6 and columns[5].startswith(prefix) and columns[3].isdigit():
+            return {"removable_mount": columns[5], "removable_free_mb": str(int(columns[3]) // 1024)}
+    return {"removable_mount": "none"}

@@ -61,6 +61,14 @@ SteamOS 3.8.24). Three facts from that run are worth carrying:
   Deck would shadow the Flatpak's own working engines with unloadable ARM ones,
   which is what `deck.yml` (`extends: gold`) exists to prune.
 
+`steamdeck.check` also reports handheld facts — battery charge, status, cycles
+and wear, the hottest thermal zone, and the microSD card's mount and free
+space — through generic sysfs and `df -kP` readers in `packs/posix/actions.py`.
+**Not yet verified on a Deck:** which battery fields Valve's fuel gauge
+populates (`charge_*` or `energy_*`, whether `cycle_count` exists) is
+unmeasured. Run `steamdeck.check` against a live Deck and replace the
+verification note in `packs/steamdeck/data/health.yml` with what it reported.
+
 ## Six decisions that were open before S1 — five now settled
 
 Full detail in `docs/architecture.md` §14 ("Open before S1").
