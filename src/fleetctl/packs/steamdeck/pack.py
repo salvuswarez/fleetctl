@@ -1,4 +1,4 @@
-"""The Steam Deck pack: probe, capabilities, and a read-only health check."""
+"""The Steam Deck pack: probe, capabilities, a read-only health check, and maintenance."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ CAPABILITIES: frozenset[Capability] = frozenset(
 
 CHECK = StepSpec(
     id="steamdeck.check",
-    summary="Report a Steam Deck's identity, uptime and free space.",
+    summary="Report a Steam Deck's identity, uptime, free space, battery, temperature and SD card.",
     effect=Effect.READ,
     requires=frozenset({Capability.EXEC, Capability.FACTS}),
     scope="device",
@@ -167,9 +167,43 @@ class SteamDeckPack:
         # passed to `df` quoted, so the shell would not expand it. `/home` is
         # the writable partition a profile actually lands on.
         facts = actions.health(context.transport, storage_path="/home")
+        facts.update(self._handheld_health(context))
         detail = ", ".join(f"{key}={value}" for key, value in sorted(facts.items()))
         context.handle.log(detail or "device answered nothing")
         return StepResult(summary=f"{context.device.id}: {detail or 'no response'}", facts=dict(facts))
+
+    def _handheld_health(self, context: DeviceStepContext) -> dict[str, str]:
+        """RETURNS: dict[str, str]: Battery, temperature and SD card facts, as enabled in `data/health.yml` or the device's `health` config. These are what a desktop health check has no reason to ask and a handheld does."""
+        return self._read_vitals(context.transport, context.config.get("health") or self._data("health"))
+
+    def vitals(self, transport: CommandRunner) -> dict[str, str]:
+        """Read battery, temperature and SD card state, for something that polls.
+
+        The same reads as `steamdeck.check`, without the identity and uptime
+        round trips and without being a step: a polled read routed through a
+        step records an operation per poll. Optional on the pack protocol,
+        like `power_state` on the Android packs.
+
+        **PARAMETERS:**
+            `transport` (CommandRunner): A connected transport to the Deck.  <br>
+
+        **RETURNS:**
+            `dict[str, str]`: Whatever of the handheld facts the Deck answered. Empty when it answered none.  <br>
+        """
+        return self._read_vitals(transport, self._data("health"))
+
+    def _read_vitals(self, runner: CommandRunner, recipe: Mapping[str, Any]) -> dict[str, str]:
+        """RETURNS: dict[str, str]: The handheld facts `recipe` enables, read with READ-only commands."""
+        facts: dict[str, str] = {}
+        if recipe.get("battery"):
+            facts.update(actions.battery(runner))
+        if recipe.get("temperature"):
+            temperature = actions.max_temperature_c(runner)
+            if temperature:
+                facts["max_temp_c"] = temperature
+        if recipe.get("removable_storage"):
+            facts.update(actions.removable_storage(runner, str(recipe.get("removable_media_root") or "/run/media")))
+        return facts
 
     def maintain(self, context: DeviceStepContext) -> StepResult:
         """Reclaim space on the writable partition.

@@ -1,0 +1,15 @@
+name: kodi-watched-pull
+description: >
+  Bring each Steam Deck's Kodi watched list up to date with the home MariaDB
+  copy. Run before a trip and after a redeploy. Stops Kodi on the Deck; the
+  watched-list addon applies the merged rows to Kodi's library at its next
+  start. Never deletes a row, and a newer row on the Deck beats home's.
+
+steps:
+  - id: pull
+    use: kodi.watched_pull
+    targets:
+      tags: [kodi]
+      type: steamdeck
+    concurrency: 1
+    on_error: continue
