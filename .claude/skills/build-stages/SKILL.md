@@ -20,7 +20,7 @@ description: The S0–S9 build stages, what each contains, its exit criterion, a
 | **S6** | MCP adapter | An agent completes `kodi-refresh` with per-step approval, fully audited | ✅ done |
 | **S7** | HA cutover | Live panel runs on `fleetctl`; `firestick_manager` archived | ✅ done (2026-08-06) |
 | **S8** | Later | `linux_host` + SSH; HTTP API if a consumer appears; `fleet.lock` | 🟡 in progress — SSH slice only |
-| **S9** | Watched-list sync | `kodi.watched_pull` then `kodi.watched_push` round-trip a watched mark between the home MariaDB and a Deck on real hardware, losing no row on either side | 🟡 in progress — code and tests landed, not yet run on hardware |
+| **S9** | Watched-list sync | `kodi.watched_pull` then `kodi.watched_push` round-trip a watched mark between the home MariaDB and a Deck on real hardware, losing no row on either side | 🟡 in progress — addon sync run on hardware 2026-12-16; plugin-play sync landed, not yet run on hardware |
 
 ## S8 in progress — what has landed and what has not
 
@@ -78,23 +78,38 @@ dependency (`deck.yml` strips `<videodatabase>` and sets
 the rest of the fleet's and is wiped by every redeploy. S9 closes that gap
 **on demand**, never as a live connection: Kodi on the Deck stays offline.
 
-- `kodi.watched_pull` merges the home MariaDB `WatchedList` database into the
-  device's local `service.watchedlist` file. Run before travel, and after a
-  redeploy.
-- `kodi.watched_push` merges the device's file back into MariaDB. Run after
-  travel, and **before any redeploy**: a deploy replaces `userdata/` wholesale,
-  including the file holding travel viewing that has not been pushed.
+Each step moves **two** kinds of record, because this fleet watches two ways:
 
-Both use the add-on's own conflict rule — per movie or episode, the newer
-`lastChange` wins — so they are safe in either order and never delete a row.
-They work on the add-on's database, never Kodi's `MyVideos*.db`: the add-on
-reconciles its file with Kodi's library on its next run, which keeps fleetctl
-out of Kodi's version-specific schema.
+| Viewing | Recorded in | Home copy |
+|---|---|---|
+| Library items (scraped from the share) | `service.watchedlist`'s own database | MariaDB `watchedlist` (lowercase: `WatchedList`, the addon default, is "Unknown database") |
+| Everything played from TMDbHelper or a provider — most viewing | Kodi's `files`/`path`/`bookmark` rows for `plugin://` URLs | MariaDB `MyVideos131`, the fleet's shared library schema |
 
-**Unverified until a live run:** that the home installs and the Deck key
-episodes by the same show id (the add-on uses whatever id the library's
-scraper recorded; the Deck's library comes from TMDb Helper `.strm` files), and
-that the add-on applies a pulled row to Kodi's library at its next start.
+- `kodi.watched_pull` merges both home copies into the device: the addon's
+  local file, and the device's own `userdata/Database/MyVideos<N>.db`. Run
+  before travel, and after a redeploy.
+- `kodi.watched_push` merges both back. Run after travel, and **before any
+  redeploy**: a deploy replaces `userdata/` wholesale.
+
+Both keep the newer row (`lastChange` for the addon, `lastPlayed` for plugin
+plays) and delete nothing. Plugin-play sync touches only rows under a
+`plugin://` path, never library rows, and picks the home schema matching the
+device's own Kodi version, refusing when home has none of that name.
+
+**What the first live runs settled (2026-12-16):**
+
+- Addon-only sync worked end to end and changed nothing visible: the Deck's
+  library is empty (wiped by every redeploy, never rescanned), so the addon
+  had no library item to apply a row to. A show watched through TMDbHelper
+  — "12 12 12" — was in neither the Fire Stick library nor `watchedlist`, only
+  in `MyVideos131.files` as `plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=tv&tmdb_id=…&season=…&episode=…`.
+  That is why plugin plays were added.
+- Live `MyVideos131` held ~1,040 plugin plays against 843 addon rows.
+
+**Unverified until a live run:** that the Deck draws a watched tick for a
+pulled TMDbHelper play. Umbrella's play URLs embed a metadata blob (plot,
+ratings, vote counts) that can change between listings; Kodi matches the exact
+URL, so some Umbrella plays may not light up — the same loss home already has.
 
 ## Six decisions that were open before S1 — five now settled
 

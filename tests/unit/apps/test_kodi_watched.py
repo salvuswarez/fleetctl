@@ -254,7 +254,7 @@ def test_settings_keep_a_resolved_ref_wrapped_until_connect() -> None:
     assert isinstance(settings.password, Secret)
     assert "example-password" not in repr(settings)
     assert settings.reveal_password() == "example-password"
-    assert (settings.port, settings.database) == (3306, "WatchedList")
+    assert (settings.port, settings.database) == (3306, "watchedlist")
 
 
 def test_a_refused_connection_is_a_fleet_error(monkeypatch: pytest.MonkeyPatch) -> None:

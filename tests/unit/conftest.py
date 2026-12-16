@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -69,3 +70,29 @@ def device_context(tmp_path: Path) -> DeviceContextFactory:
         )
 
     return _build
+
+
+# The three tables' columns as the live home `MyVideos131` reports them
+# (2026-12-16), in Kodi's SQLite spelling.
+KODI_VIDEO_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS path (idPath INTEGER PRIMARY KEY, strPath TEXT, strContent TEXT, strScraper TEXT, strHash TEXT, scanRecursive INTEGER, "
+    "useFolderNames BOOL, strSettings TEXT, noUpdate BOOL, exclude BOOL, allAudio BOOL, dateAdded TEXT, idParentPath INTEGER)",
+    "CREATE TABLE IF NOT EXISTS files (idFile INTEGER PRIMARY KEY, idPath INTEGER, strFilename TEXT, playCount INTEGER, lastPlayed TEXT, dateAdded TEXT)",
+    "CREATE TABLE IF NOT EXISTS bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds DOUBLE, totalTimeInSeconds DOUBLE, "
+    "thumbNailImage TEXT, player TEXT, playerState TEXT, type INTEGER)",
+)
+
+
+@pytest.fixture
+def kodi_db() -> Callable[[Path], Path]:
+    """RETURNS: Callable[[Path], Path]: Makes an empty Kodi video database at the given path."""
+
+    def _make(path: Path) -> Path:
+        connection = sqlite3.connect(path)
+        for statement in KODI_VIDEO_SCHEMA:
+            connection.execute(statement)
+        connection.commit()
+        connection.close()
+        return path
+
+    return _make

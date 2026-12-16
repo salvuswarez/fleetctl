@@ -22,8 +22,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
+from fleetctl.apps.kodi.plays import KodiPlayStore, PlayStore
 from fleetctl.core.config.secrets import Secret
 from fleetctl.core.errors import FleetError
+
+# The addon's schema on the home server, as every Fire Stick's `mysql_db` names
+# it. Verified against the live server 2026-12-16: `WatchedList` is refused.
+DEFAULT_DATABASE = "watchedlist"
 
 # Where the addon keeps its file when `extdb` is off, relative to Kodi's
 # profile root. `db_format: "0"` in `deck.yml` selects this file.
@@ -201,7 +206,7 @@ class MariaDbSettings:
     **PARAMETERS:**
         `host` (str): Server address.  <br>
         `port` (int): Server port. Defaults to ``3306``.  <br>
-        `database` (str): Schema name. Defaults to ``WatchedList``, the addon's own default for `mysql_db`.  <br>
+        `database` (str): The addon's schema name. Defaults to ``watchedlist``: what this fleet's addons are set to, and not the addon's own ``WatchedList`` default — MariaDB on Linux compares schema names case-sensitively, so the wrong case is "Unknown database".  <br>
         `user` (Secret | str): Login, normally a resolved `!ref`.  <br>
         `password` (Secret | str): Password, normally a resolved `!ref`. Never logged: unwrapped only when the connection is opened.  <br>
         `connect_timeout_s` (int): Seconds to wait for the server before giving up. Defaults to ``10``.  <br>
@@ -209,7 +214,7 @@ class MariaDbSettings:
 
     host: str
     port: int = 3306
-    database: str = "WatchedList"
+    database: str = DEFAULT_DATABASE
     user: Secret | str = ""
     password: Secret | str = ""
     connect_timeout_s: int = 10
@@ -232,7 +237,7 @@ class MariaDbSettings:
         return cls(
             host=str(data["host"]),
             port=int(data.get("port", 3306)),
-            database=str(data.get("database", "WatchedList")),
+            database=str(data.get("database") or DEFAULT_DATABASE),
             user=_secret_or_str(data.get("user", "")),
             password=_secret_or_str(data.get("password", "")),
             connect_timeout_s=int(data.get("connect_timeout_s", 10)),
@@ -320,12 +325,7 @@ StoreOpener = Callable[[MariaDbSettings], WatchedStore]
 
 
 def open_mariadb(settings: MariaDbSettings) -> WatchedStore:
-    """Connect to the home database with PyMySQL.
-
-    PyMySQL rather than a C client: it is pure Python, so it installs inside
-    Home Assistant's container without a compiler or `libmariadb`. It is an
-    optional extra, imported here and nowhere else, so a fleet without a home
-    database never needs it.
+    """Connect to the home copy of the addon's database.
 
     **PARAMETERS:**
         `settings` (MariaDbSettings): Where to connect.  <br>
@@ -336,24 +336,56 @@ def open_mariadb(settings: MariaDbSettings) -> WatchedStore:
     **RAISES:**
         `FleetError`: If PyMySQL is missing or the server refused the connection.  <br>
     """
+    return MariaDbWatchedStore(_connect(settings, settings.database))
+
+
+def open_mariadb_plays(settings: MariaDbSettings, database: str) -> PlayStore:
+    """Connect to the home fleet's shared Kodi video database, as the same login.
+
+    **PARAMETERS:**
+        `settings` (MariaDbSettings): Where to connect. Its `database` is ignored: that names the addon's schema.  <br>
+        `database` (str): The video schema, matched to the device's own Kodi version (``MyVideos131``).  <br>
+
+    **RETURNS:**
+        `PlayStore`: An open store. The caller closes it.  <br>
+
+    **RAISES:**
+        `FleetError`: If PyMySQL is missing, or the server refused the connection — including when home has no schema of that name, which means the two Kodis are different major versions.  <br>
+    """
+    return KodiPlayStore(_connect(settings, database), "%s")
+
+
+def _connect(settings: MariaDbSettings, database: str) -> Any:
+    """Open a PyMySQL connection to one schema.
+
+    PyMySQL rather than a C client: it is pure Python, so it installs inside
+    Home Assistant's container without a compiler or `libmariadb`. It is an
+    optional extra, imported here and nowhere else, so a fleet without a home
+    database never needs it.
+
+    **RETURNS:**
+        `Any`: An open connection with autocommit off.  <br>
+
+    **RAISES:**
+        `FleetError`: If PyMySQL is missing or the server refused the connection.  <br>
+    """
     try:
         import pymysql
     except ImportError as exc:
         raise FleetError("Watched-list sync needs the optional dependency: pip install 'fleetctl[watched]'") from exc
     try:
-        connection = pymysql.connect(
+        return pymysql.connect(
             host=settings.host,
             port=settings.port,
             user=settings.reveal_user(),
             password=settings.reveal_password(),
-            database=settings.database,
+            database=database,
             connect_timeout=settings.connect_timeout_s,
             autocommit=False,
             charset="utf8mb4",
         )
     except Exception as exc:  # pymysql.err.* — message names host and user, never the password
-        raise FleetError(f"Could not connect to the watched-list database at {settings.host}:{settings.port}: {exc}") from exc
-    return MariaDbWatchedStore(connection)
+        raise FleetError(f"Could not connect to {database} at {settings.host}:{settings.port}: {exc}") from exc
 
 
 def _assemble(movies: Iterable[tuple[Any, ...]], episodes: Iterable[tuple[Any, ...]], shows: Iterable[tuple[Any, ...]]) -> WatchedList:

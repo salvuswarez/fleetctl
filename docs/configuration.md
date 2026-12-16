@@ -134,14 +134,14 @@ kodi:
   watched_sync:
     host: 192.168.1.50
     port: 3306                # optional
-    database: WatchedList     # optional; the watched-list addon's default
+    database: watchedlist     # optional; the addon's schema (case-sensitive on MariaDB)
     user: !ref env:WATCHEDLIST_USER
     password: !ref env:WATCHEDLIST_PASS
 ```
 
-Where the home copy of the `service.watchedlist` addon's database lives. Read only by `kodi.watched_pull` (home → device) and `kodi.watched_push` (device → home), shipped as the `kodi-watched-pull` and `kodi-watched-push` workflows targeting Steam Decks. fleetctl connects to the database itself and copies the addon's file to and from the device over SSH, so the device never holds this address or password and its Kodi keeps working away from home.
+Where the home fleet's watched state lives on MariaDB. Read only by `kodi.watched_pull` (home → device) and `kodi.watched_push` (device → home), shipped as the `kodi-watched-pull` and `kodi-watched-push` workflows targeting Steam Decks. fleetctl connects to the database itself and copies files to and from the device over SSH, so the device never holds this address or password and its Kodi keeps working away from home.
 
-Both steps merge with the addon's own rule — per movie or episode, the newer change wins — and never delete a row, so either can run at any time. Run **push before a redeploy**: a deploy replaces the device's profile, including the file holding unsent travel viewing. Needs the optional extra: `pip install 'fleetctl[watched]'`. A device can override any field under its own `vars.kodi.watched_sync`.
+Each step moves two kinds of record with the same login: library items through the `service.watchedlist` addon's schema (`database`), and everything played from TMDbHelper or a provider addon through Kodi's own play records in the shared `MyVideos<N>` schema, matched to the device's Kodi version. Both merges keep the newer row and never delete one, so either step can run at any time. Run **push before a redeploy**: a deploy replaces the device's profile, including the files holding unsent travel viewing. Needs the optional extra: `pip install 'fleetctl[watched]'`. A device can override any field under its own `vars.kodi.watched_sync`.
 
 <br/>
 
