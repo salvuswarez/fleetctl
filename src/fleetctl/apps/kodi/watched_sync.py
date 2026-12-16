@@ -16,6 +16,13 @@ Each step moves two kinds of record, because this fleet watches two ways:
 
 Both merges keep the newer row and delete nothing, so either step can run at
 any time and repeating one is harmless.
+
+A device whose TMDbHelper writes its library to a local folder also gets home's
+library rebuilt there (`library.py`): the `.strm` tree, the folders registered
+for scanning, and each file's watched state written ahead of the scan. Without
+a library, TMDbHelper draws no tick outside the Videos window however the play
+records are synced. Push carries the device's library viewing back onto the
+same files at home.
 """
 
 from __future__ import annotations
@@ -26,9 +33,11 @@ import shlex
 from pathlib import Path
 from typing import Mapping
 
+from fleetctl.apps.kodi.library import HomeLibrary, library_roots, plays_at, rehome, tar_bytes, tree
 from fleetctl.apps.kodi.plays import (
     VIDEO_DB_DIR,
     Plays,
+    PlayStore,
     PlayStoreOpener,
     newer_plays,
     newest,
@@ -54,11 +63,15 @@ from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec
 
 LOGGER = logging.getLogger(__name__)
 
+# TMDbHelper's settings, which name the device's library folders.
+_TMDBHELPER_SETTINGS = "userdata/addon_data/plugin.video.themoviedb.helper/settings.xml"
+
 PULL = StepSpec(
     id="kodi.watched_pull",
-    summary="Merge home watched state (library and plugin plays) into a device's local copy. Stops Kodi on the device.",
-    # Rewrites rows on the device and stops Kodi. Deletes nothing: a row the
-    # device has and home lacks is kept, and a newer device row beats home's.
+    summary="Merge home watched state (library and plugin plays) into a device's local copy, rebuilding home's library in its local library folders. Stops Kodi on the device.",
+    # Rewrites rows on the device, writes `.strm` files into its library
+    # folders, and stops Kodi. Deletes nothing: a row or file the device has
+    # and home lacks is kept, and a newer device row beats home's.
     effect=Effect.MUTATING,
     requires=frozenset({Capability.EXEC, Capability.FILES, Capability.STATE, Capability.APPS}),
     scope="device",
@@ -120,7 +133,8 @@ class WatchedSync:
         context.handle.log(f"Reading the home watched list from {settings.host}...")
         home = self._read_home(settings)
         video_db = _device_video_db(context)
-        home_plays = self._read_home_plays(context, settings, video_db) if video_db else {}
+        roots = _device_library_roots(context) if video_db else {}
+        home_plays, library = self._read_home_plays(context, settings, video_db) if video_db else ({}, HomeLibrary())
 
         identifier = state_spec().identifier_for(context.state.platform)
         context.handle.check_cancelled()
@@ -130,8 +144,9 @@ class WatchedSync:
             _refuse_hot_journal(context, _video_path(context, video_db))
 
         changes = self._pull_addon(context, home)
-        plays = self._pull_plays(context, video_db, home_plays) if video_db else {}
-        return _result(context, "received from home", changes, plays)
+        mirrored = _mirror_library(context, library, roots)
+        plays = self._pull_plays(context, video_db, home_plays, library, roots) if video_db else {}
+        return _result(context, "received from home", changes, plays, mirrored)
 
     def push(self, context: DeviceStepContext) -> StepResult:
         """Bring home's watched state up to date with the device.
@@ -157,17 +172,20 @@ class WatchedSync:
             context.handle.log(f"{context.device.id}'s Kodi has no video database yet; no plays to send.")
         else:
             local = context.workspace / f"{video_db}.db"
+            roots = _device_library_roots(context)
             if _fetch(context, _video_path(context, video_db), local):
                 store = open_sqlite_plays(local)
                 try:
                     travelled = store.read()
+                    travelled_library = store.read(tuple(roots.values()))
                 finally:
                     store.close()
                 context.handle.check_cancelled()
-                context.handle.log(f"Merging plugin plays into {video_db} at {settings.host}...")
+                context.handle.log(f"Merging plugin and library plays into {video_db} at {settings.host}...")
                 home = self._plays_opener(settings, video_db)
                 try:
                     plays = newer_plays(travelled, home.read())
+                    plays.update(_library_plays_for_home(home, travelled_library, roots))
                     home.upsert(plays)
                 finally:
                     home.close()
@@ -191,19 +209,30 @@ class WatchedSync:
             context.transport.put(local, remote, effect=Effect.MUTATING)
         return changes
 
-    def _pull_plays(self, context: DeviceStepContext, video_db: str, home_plays: Plays) -> Plays:
-        """RETURNS: Plays: The plugin plays the device took. Its database is rewritten only if something changed."""
+    def _pull_plays(self, context: DeviceStepContext, video_db: str, home_plays: Plays, library: HomeLibrary, roots: dict[str, str]) -> Plays:
+        """Merge home's plays into the device's video database.
+
+        Library files' rows are written under the device's own folders before
+        Kodi has scanned them. Kodi's scanner reuses an existing `files` row
+        for a path it adds, so the episode arrives in the library already
+        carrying its play count.
+
+        **RETURNS:**
+            `Plays`: The plugin and library plays the device took. Its database is rewritten only if something changed.  <br>
+        """
         remote = _video_path(context, video_db)
         local = context.workspace / f"{video_db}.db"
         if not _fetch(context, remote, local):
             return {}
         device = open_sqlite_plays(local)
         try:
+            registered = [device.register_source(library.sources[content].at(root)) for content, root in roots.items() if content in library.sources]
             plays = newer_plays(home_plays, device.read())
+            plays.update(newer_plays(plays_at(library, roots), device.read(tuple(roots.values()))))
             device.upsert(plays)
         finally:
             device.close()
-        if plays:
+        if plays or any(registered):
             context.handle.check_cancelled()
             context.transport.put(local, remote, effect=Effect.MUTATING)
         return plays
@@ -230,18 +259,19 @@ class WatchedSync:
             store.close()
         return changes
 
-    def _read_home_plays(self, context: DeviceStepContext, settings: MariaDbSettings, video_db: str) -> Plays:
-        """RETURNS: Plays: Home's plugin plays from the schema matching the device's Kodi version, plus its library and Umbrella plays re-keyed as TMDbHelper plays."""
-        context.handle.log(f"Reading plugin plays from {video_db} at {settings.host}...")
+    def _read_home_plays(self, context: DeviceStepContext, settings: MariaDbSettings, video_db: str) -> tuple[Plays, HomeLibrary]:
+        """RETURNS: tuple[Plays, HomeLibrary]: Home's plugin plays from the schema matching the device's Kodi version, plus its library and Umbrella plays re-keyed as TMDbHelper plays; and its library."""
+        context.handle.log(f"Reading plugin plays and the library from {video_db} at {settings.host}...")
         store = self._plays_opener(settings, video_db)
         try:
             plays = store.read()
-            library = store.read_library_as_tmdbhelper()
+            as_tmdbhelper = store.read_library_as_tmdbhelper()
+            library = store.read_library()
         finally:
             store.close()
         # The device's menus look ticks up by TMDbHelper's URL, so everything
         # home watched another way is also offered under that URL.
-        return newest(plays, umbrella_as_tmdbhelper(plays), library)
+        return newest(plays, umbrella_as_tmdbhelper(plays), as_tmdbhelper), library
 
     def _read_home(self, settings: MariaDbSettings) -> WatchedList:
         """RETURNS: WatchedList: Every row of the home copy. Read before touching the device, so an unreachable server stops the step with Kodi still running."""
@@ -262,6 +292,59 @@ def _device_video_db(context: DeviceStepContext) -> str | None:
     """RETURNS: str | None: The device's live video database name (``MyVideos131``), or ``None`` before Kodi's first start."""
     folder = posixpath.join(context.state.state_root(state_spec()), VIDEO_DB_DIR)
     return video_database(context.transport.exec_ok(f"ls -1 {shlex.quote(folder)}", effect=Effect.READ))
+
+
+def _device_library_roots(context: DeviceStepContext) -> dict[str, str]:
+    """RETURNS: dict[str, str]: Where the device's TMDbHelper keeps each library, when that is a local folder; empty when it has no settings file or writes to a share."""
+    local = context.workspace / "tmdbhelper-settings.xml"
+    if not _fetch(context, posixpath.join(context.state.state_root(state_spec()), _TMDBHELPER_SETTINGS), local):
+        return {}
+    return library_roots(local.read_text(encoding="utf-8", errors="replace"))
+
+
+def _mirror_library(context: DeviceStepContext, library: HomeLibrary, roots: dict[str, str]) -> int:
+    """Write home's `.strm` tree into the device's library folders.
+
+    One archive per folder, extracted over what is there: files are added
+    or rewritten, never removed, so anything the device's own TMDbHelper
+    added stays.
+
+    **RETURNS:**
+        `int`: How many files were written.  <br>
+    """
+    written = 0
+    for content, root in roots.items():
+        files = tree(library, content)
+        if not files:
+            continue
+        context.handle.check_cancelled()
+        context.handle.log(f"Writing {len(files)} library file(s) into {root}...")
+        archive = context.workspace / f"library-{content}.tar"
+        archive.write_bytes(tar_bytes(files))
+        remote = posixpath.join(root, ".fleetctl-library.tar")
+        context.transport.exec_ok(f"mkdir -p {shlex.quote(root)}", effect=Effect.MUTATING)
+        context.transport.put(archive, remote, effect=Effect.MUTATING)
+        context.transport.exec_ok(f"tar -xf {shlex.quote(remote)} -C {shlex.quote(root)} && rm -f {shlex.quote(remote)}", effect=Effect.MUTATING)
+        written += len(files)
+    return written
+
+
+def _library_plays_for_home(home: PlayStore, travelled: Plays, roots: dict[str, str]) -> Plays:
+    """Map the device's library viewing onto the same files in home's library.
+
+    Only files home already has are written: a row for a file home lacks
+    would be a `files` row no library item points at.
+
+    **RETURNS:**
+        `Plays`: The home rows to update.  <br>
+    """
+    if not travelled:
+        return {}
+    library = home.read_library()
+    home_roots = {content: source.root for content, source in library.sources.items()}
+    known = {(home_roots[item.content] + item.folder, item.filename) for item in library.files if item.content in home_roots}
+    rehomed = {key: play for key, play in rehome(travelled, roots, home_roots).items() if key in known}
+    return newer_plays(rehomed, home.read(tuple(home_roots.values())))
 
 
 def _video_path(context: DeviceStepContext, video_db: str) -> str:
@@ -315,8 +398,11 @@ def _fetch(context: DeviceStepContext, remote: str, local: Path) -> bool:
     return True
 
 
-def _result(context: DeviceStepContext, verb: str, changes: WatchedList, plays: Plays) -> StepResult:
+def _result(context: DeviceStepContext, verb: str, changes: WatchedList, plays: Plays, mirrored: int = 0) -> StepResult:
     """RETURNS: StepResult: A summary and counts, the same shape for both directions."""
-    summary = f"{context.device.id}: {len(changes.movies)} movie(s), {len(changes.episodes)} episode(s), {len(plays)} plugin play(s) {verb}"
+    summary = f"{context.device.id}: {len(changes.movies)} movie(s), {len(changes.episodes)} episode(s), {len(plays)} play(s) {verb}"
+    if mirrored:
+        summary += f"; {mirrored} library file(s) written"
     context.handle.log(summary)
-    return StepResult(summary=summary, facts={"movies": len(changes.movies), "episodes": len(changes.episodes), "plays": len(plays)})
+    facts = {"movies": len(changes.movies), "episodes": len(changes.episodes), "plays": len(plays), "library_files": mirrored}
+    return StepResult(summary=summary, facts=facts)

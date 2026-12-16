@@ -74,6 +74,10 @@ apply_settings:
     guisettings.xml:
       # Sends a wake-on-LAN packet to a server before every access to it.
       powermanagement.wakeonaccess: "false"
+      # Scans the library at every start. `kodi.watched_pull` rebuilds home's
+      # library as .strm files in the folders below; the scan is what turns
+      # them into library items, and so into ticks TMDbHelper draws itself.
+      videolibrary.updateonstartup: "true"
 
     addon_data/service.watchedlist/settings.xml:
       # 0 = File (local SQLite), 1 = MySQL — read off the addon's own
@@ -98,8 +102,10 @@ apply_settings:
 
 # Where Umbrella's downloads land, so they are browsable under Videos → Files.
 #
-# Sources only, never scraped into the library: the library index is reset by
-# every redeploy (above), and the hub rows read these folders directly.
+# The download folders are sources only, never scraped into the library: the
+# hub rows read them directly. The two Library folders are where
+# `kodi.watched_pull` rebuilds home's .strm library; the pull also marks them
+# for scanning in the video database, since a redeploy resets that index.
 # Adds the two download rows to the home hub; everything else is inherited.
 apply_hub_layout:
   layout: arctic-fuse-3-deck
@@ -111,6 +117,12 @@ add_video_sources:
       thumbnail: DefaultMovies.png
     - name: Deck Downloads - TV Shows
       path: /run/media/deck/SC400/kodi/TVShows/
+      thumbnail: DefaultTVShows.png
+    - name: Deck Library - Movies
+      path: /run/media/deck/SC400/kodi/Library/Movies/
+      thumbnail: DefaultMovies.png
+    - name: Deck Library - TV Shows
+      path: /run/media/deck/SC400/kodi/Library/TVShows/
       thumbnail: DefaultTVShows.png
 
 prune_addons:

@@ -108,14 +108,32 @@ def test_nothing_configured_is_a_clean_no_op(profile: Path) -> None:
     assert AddVideoSources().apply(profile, {}) == []
 
 
-def test_the_deck_profile_adds_both_download_folders() -> None:
+def test_the_deck_profile_adds_the_download_and_library_folders() -> None:
     # Act
     chain = {transform.name: transform for transform in KodiApp("deck").transforms}
 
     # Assert
     assert "add_video_sources" in chain
     paths = {entry["path"] for entry in chain["add_video_sources"].sources}  # type: ignore[attr-defined]
-    assert paths == {"/run/media/deck/SC400/kodi/Movies/", "/run/media/deck/SC400/kodi/TVShows/"}
+    assert paths == {
+        "/run/media/deck/SC400/kodi/Movies/",
+        "/run/media/deck/SC400/kodi/TVShows/",
+        "/run/media/deck/SC400/kodi/Library/Movies/",
+        "/run/media/deck/SC400/kodi/Library/TVShows/",
+    }
+
+
+def test_the_deck_library_sources_are_where_tmdbhelper_writes_its_library() -> None:
+    """The pull rebuilds home's library in TMDbHelper's folders; a source anywhere else is never scanned."""
+    # Arrange
+    chain = {transform.name: transform for transform in KodiApp("deck").transforms}
+    tmdbhelper = chain["apply_settings"].overrides["addon_data/plugin.video.themoviedb.helper/settings.xml"]  # type: ignore[attr-defined]
+
+    # Act
+    paths = {entry["path"] for entry in chain["add_video_sources"].sources}  # type: ignore[attr-defined]
+
+    # Assert
+    assert {tmdbhelper["movies_library"], tmdbhelper["tvshows_library"]} <= paths
 
 
 def test_the_gold_profile_adds_none() -> None:

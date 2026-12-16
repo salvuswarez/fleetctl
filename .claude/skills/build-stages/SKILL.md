@@ -115,9 +115,25 @@ device's own Kodi version, refusing when home has none of that name.
   TMDbHelper rows offered from 410 to 1,515. A later push sends those rows home
   too, which is harmless: they only add ticks to home's TMDbHelper menus.
 
-**Unverified until a live run:** that the Deck ticks a *movie* from a
-re-keyed row (the movie URL shape is read off the home database, but only an
-episode has been seen to tick).
+- Re-keying alone still drew no Bad Monkey tick: the rows were on the Deck
+  at the exact URL (read back off its `MyVideos131.db`), but with no library
+  TMDbHelper sets no play count itself, and Kodi fills one from `files` only in
+  the **Videos window** (`CGUIWindowVideoBase::LoadVideoInfo` →
+  `GetPlayCounts`) — never in a dialog, an info screen or a widget. So **a pull
+  now rebuilds home's library on the Deck** (`apps/kodi/library.py`): the
+  TMDbHelper `.strm`/`.nfo` tree generated from home's `path`/`files`/`episode`
+  rows into the device's TMDbHelper library folders (no SMB copy), the root
+  folders registered on their `path` rows with home's scraper and settings,
+  and every watched file's `files` row written under the Deck path ahead of
+  the scan. `videolibrary.updateonstartup` turns the tree into library items at
+  the next Kodi start. Push maps library viewing back onto the same file at
+  home, and only onto files home has. Live home: 937 `.strm` episodes (60
+  `episode` rows have no file), 6 movies.
+
+**Unverified until a live run:** that Kodi's scan reuses the pre-written
+`files` rows (so library items arrive ticked), that the scan reads
+TMDbHelper's bare-URL `.nfo`s offline from home, and that the Deck ticks a
+*movie* from a re-keyed row.
 
 ## Six decisions that were open before S1 — five now settled
 
