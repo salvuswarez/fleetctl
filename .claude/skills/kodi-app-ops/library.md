@@ -28,7 +28,16 @@ removing it alone still leaves the device dialing home:
 | `powermanagement.wakeonaccess` | wake-on-LAN to the router | `apply_settings` |
 
 The cost: the Deck's library and watched state live in `userdata/Database/`, and a deploy replaces
-`userdata/` wholesale, so **they reset at every redeploy**. When a new capture gains another
+`userdata/` wholesale, so **they reset at every redeploy**. `kodi.watched_pull` / `kodi.watched_push`
+copy watched state across on demand (build-stages S9).
+
+**Most watched state is not library state.** Viewing started from TMDbHelper and played through a
+provider is never a library item. Kodi records it as a `files` row keyed by the exact `plugin://` play
+URL (plus a type-1 `bookmark` for resume), in `MyVideos<N>` — on MariaDB for the home fleet. The
+`service.watchedlist` addon reconciles library items only and never sees these. So "watchedlist synced
+and nothing changed" on the Deck is expected: its library is empty, and the ticks that matter come from
+the plugin rows. Home's addon schema is `watchedlist` (lowercase); `WatchedList`, the addon default, is
+refused as an unknown database. When a new capture gains another
 network reference, the test that guards this is `tests/unit/apps/test_kodi_local_only.py`; extend
 its fixture from a real build, not from memory.
 

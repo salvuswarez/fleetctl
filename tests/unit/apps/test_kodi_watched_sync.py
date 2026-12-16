@@ -16,6 +16,7 @@ from typing import Any, Callable
 import pytest
 
 from fleetctl.apps.kodi.pack import KodiApp
+from fleetctl.apps.kodi.plays import PlayStore, PluginPlay, open_sqlite_plays
 from fleetctl.apps.kodi.watched import ADDON_DB, MariaDbSettings, Play, SqliteWatchedStore, WatchedList, WatchedStore
 from fleetctl.apps.kodi.watched_sync import PULL, PUSH, WatchedSync
 from fleetctl.core.effects import Effect
@@ -140,7 +141,7 @@ def test_pull_keeps_trip_viewing_and_adds_what_home_has(device_context: Any, tmp
     merged = _read(tmp_path / "check.db", transport.files[REMOTE])
     assert merged.movies == {1: TRIP_ROW, 2: HOME_ROW}
     assert merged.episodes == {(7, 1, 1): HOME_EPISODE}
-    assert result.facts == {"movies": 1, "episodes": 1}
+    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0}
     assert context.apps.stopped == ["tv.kodi.Kodi"]
 
 
@@ -213,7 +214,7 @@ def test_push_sends_trip_viewing_home_and_keeps_newer_home_rows(device_context: 
     merged = _read(home, home.read_bytes())
     assert merged.movies == {1: TRIP_ROW, 9: newer_at_home}
     assert merged.episodes == {(7, 1, 1): TRIP_EPISODE}
-    assert result.facts == {"movies": 1, "episodes": 1}
+    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0}
     assert context.apps.stopped == []
     assert not [call for call in transport.calls if call.kind == "put"]
 
@@ -226,10 +227,145 @@ def test_push_from_a_device_without_a_file_sends_nothing(device_context: Any, op
     result = WatchedSync(opener).push(_context(device_context, transport))
 
     # Assert
-    assert result.facts == {"movies": 0, "episodes": 0}
+    assert result.facts == {"movies": 0, "episodes": 0, "plays": 0}
 
 
 def test_an_unconfigured_fleet_is_told_what_to_set(device_context: Any, opener: Any) -> None:
     # Act / Assert
     with pytest.raises(FleetError, match="kodi.watched_sync.host"):
         WatchedSync(opener).pull(_context(device_context, FileTransport(), config={}))
+
+
+# --- Plugin plays: Kodi's own records for provider playback ------------------
+
+VIDEO = posixpath.join(ROOT, "userdata/Database/MyVideos131.db")
+VIDEO_SCRIPT = {
+    f"ls -1 {ROOT}/userdata/Database": "Addons33.db\nMyVideos131.db\nTextures13.db\n",
+    f"test -f {VIDEO} && echo present": "present\n",
+}
+PLAY_ROOT = "plugin://plugin.video.themoviedb.helper/"
+EPISODE_URL = PLAY_ROOT + "?info=play&tmdb_type=tv&tmdb_id=1000&season=1&episode=1"
+MOVIE_URL = PLAY_ROOT + "?info=play&tmdb_type=movie&tmdb_id=2000"
+HOME_PLAY = PluginPlay(1, "2026-11-19 18:31:04")
+TRIP_PLAY = PluginPlay(2, "2026-12-01 21:00:00")
+
+
+@pytest.fixture
+def home_videos(tmp_path: Path, kodi_db: Callable[[Path], Path]) -> Path:
+    return kodi_db(tmp_path / "home-MyVideos131.db")
+
+
+@pytest.fixture
+def video_bytes(kodi_db: Callable[[Path], Path]) -> Callable[[Path, dict[tuple[str, str], PluginPlay]], bytes]:
+    def _make(path: Path, plays: dict[tuple[str, str], PluginPlay]) -> bytes:
+        kodi_db(path)
+        store = open_sqlite_plays(path)
+        store.upsert(plays)
+        store.close()
+        return path.read_bytes()
+
+    return _make
+
+
+@pytest.fixture
+def plays_opener(home_videos: Path) -> Callable[[MariaDbSettings, str], PlayStore]:
+    def _open(settings: MariaDbSettings, database: str) -> PlayStore:
+        assert database == "MyVideos131"
+        return open_sqlite_plays(home_videos)
+
+    return _open
+
+
+def _plays(path: Path, payload: bytes | None = None) -> dict[tuple[str, str], PluginPlay]:
+    if payload is not None:
+        path.write_bytes(payload)
+    store = open_sqlite_plays(path)
+    try:
+        return store.read()
+    finally:
+        store.close()
+
+
+def test_pull_gives_the_device_home_plugin_plays_and_keeps_its_own_newer_ones(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    video_bytes(home_videos, {(PLAY_ROOT, EPISODE_URL): HOME_PLAY, (PLAY_ROOT, MOVIE_URL): HOME_PLAY})
+    device_videos = video_bytes(tmp_path / "seed-videos.db", {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY})
+    transport = FileTransport(responses=VIDEO_SCRIPT, files={VIDEO: device_videos})
+    context = _context(device_context, transport)
+
+    # Act
+    result = WatchedSync(opener, plays_opener).pull(context)
+
+    # Assert
+    assert _plays(tmp_path / "check.db", transport.files[VIDEO]) == {(PLAY_ROOT, EPISODE_URL): HOME_PLAY, (PLAY_ROOT, MOVIE_URL): TRIP_PLAY}
+    assert result.facts["plays"] == 1
+
+
+def test_pull_does_not_rewrite_a_video_database_that_is_already_current(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    video_bytes(home_videos, {(PLAY_ROOT, MOVIE_URL): HOME_PLAY})
+    device_videos = video_bytes(tmp_path / "seed-videos.db", {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY})
+    transport = FileTransport(responses=VIDEO_SCRIPT, files={VIDEO: device_videos})
+
+    # Act
+    WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    assert VIDEO not in [call.argument for call in transport.calls if call.kind == "put"]
+
+
+def test_pull_refuses_to_write_beside_a_leftover_journal(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    """SQLite would replay the journal over the merged file at Kodi's next start."""
+    # Arrange
+    _sqlite_bytes(home, WatchedList(movies={1: HOME_ROW}))
+    video_bytes(home_videos, {(PLAY_ROOT, MOVIE_URL): HOME_PLAY})
+    journal_check = f"ls -1 {VIDEO}-journal {VIDEO}-wal 2>/dev/null"
+    transport = FileTransport(responses={**VIDEO_SCRIPT, journal_check: f"{VIDEO}-journal\n"}, files={VIDEO: video_bytes(tmp_path / "seed.db", {})})
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="unfinished write"):
+        WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+    assert not [call for call in transport.calls if call.kind == "put"]
+
+
+def test_pull_leaves_kodi_running_when_home_has_no_matching_video_schema(device_context: Any, home: Path, opener: Any) -> None:
+    """A different Kodi major version at home: stop before touching the device."""
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+
+    def wrong_version(settings: MariaDbSettings, database: str) -> PlayStore:
+        raise FleetError(f"Could not connect to {database} at 192.168.1.50:3306: Unknown database")
+
+    transport = FileTransport(responses=VIDEO_SCRIPT)
+    context = _context(device_context, transport)
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="Unknown database"):
+        WatchedSync(opener, wrong_version).pull(context)
+    assert context.apps.stopped == []
+
+
+def test_push_sends_the_devices_plugin_plays_home(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    # Arrange
+    video_bytes(home_videos, {(PLAY_ROOT, MOVIE_URL): HOME_PLAY})
+    device_videos = video_bytes(tmp_path / "seed-videos.db", {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY, (PLAY_ROOT, EPISODE_URL): TRIP_PLAY})
+    transport = FileTransport(responses=VIDEO_SCRIPT, files={VIDEO: device_videos})
+    context = _context(device_context, transport)
+
+    # Act
+    result = WatchedSync(opener, plays_opener).push(context)
+
+    # Assert
+    assert _plays(home_videos) == {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY, (PLAY_ROOT, EPISODE_URL): TRIP_PLAY}
+    assert result.facts == {"movies": 0, "episodes": 0, "plays": 2}
+    assert context.apps.stopped == []

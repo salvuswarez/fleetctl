@@ -6,8 +6,16 @@ from the rest of the fleet. These two steps reconcile it on demand — before a
 trip, after one, after a redeploy — without the device ever holding the home
 database's address or password.
 
-Both directions use the addon's own rule (newer `lastChange` wins, nothing is
-deleted), so either can run at any time and repeating one is harmless.
+Each step moves two kinds of record, because this fleet watches two ways:
+
+- library items, through the `service.watchedlist` addon's database (`watched.py`);
+- everything played from a TMDbHelper node or a provider addon, which is never
+  a library item, through Kodi's own play records for `plugin://` URLs
+  (`plays.py`). On the home fleet those live in the shared `MyVideos*` schema
+  on the same MariaDB, so that is where the device's are merged to and from.
+
+Both merges keep the newer row and delete nothing, so either step can run at
+any time and repeating one is harmless.
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ import shlex
 from pathlib import Path
 from typing import Mapping
 
+from fleetctl.apps.kodi.plays import VIDEO_DB_DIR, Plays, PlayStoreOpener, newer_plays, open_sqlite_plays, video_database
 from fleetctl.apps.kodi.spec import APP_ID, state_spec
 from fleetctl.apps.kodi.watched import (
     ADDON_DB,
@@ -27,6 +36,7 @@ from fleetctl.apps.kodi.watched import (
     WatchedList,
     newer_in,
     open_mariadb,
+    open_mariadb_plays,
 )
 from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import FleetError
@@ -37,7 +47,7 @@ LOGGER = logging.getLogger(__name__)
 
 PULL = StepSpec(
     id="kodi.watched_pull",
-    summary="Merge the home watched list into a device's local one. Stops Kodi on the device.",
+    summary="Merge home watched state (library and plugin plays) into a device's local copy. Stops Kodi on the device.",
     # Rewrites rows on the device and stops Kodi. Deletes nothing: a row the
     # device has and home lacks is kept, and a newer device row beats home's.
     effect=Effect.MUTATING,
@@ -47,7 +57,7 @@ PULL = StepSpec(
 
 PUSH = StepSpec(
     id="kodi.watched_push",
-    summary="Merge a device's local watched list into the home one.",
+    summary="Merge a device's local watched state (library and plugin plays) into the home databases.",
     # Writes the home database every other Kodi in the fleet reads. Deletes
     # nothing, and a row is only replaced by one with a newer lastChange.
     effect=Effect.MUTATING,
@@ -59,16 +69,18 @@ PUSH = StepSpec(
 class WatchedSync:
     """The pull and push steps, bound to a way of reaching the home database.
 
-    The opener is injected rather than called from inside the step so a test
-    can hand in a SQLite store where production connects to MariaDB. The app
-    pack registers this with the real opener; nothing else constructs one.
+    The openers are injected rather than called from inside the step so a test
+    can hand in SQLite stores where production connects to MariaDB. The app
+    pack registers this with the real openers; nothing else constructs one.
 
     **PARAMETERS:**
-        `opener` (StoreOpener): Opens the home store from resolved settings. Defaults to `open_mariadb`.  <br>
+        `opener` (StoreOpener): Opens the home addon store from resolved settings. Defaults to `open_mariadb`.  <br>
+        `plays_opener` (PlayStoreOpener): Opens the home video schema of a given name. Defaults to `open_mariadb_plays`.  <br>
     """
 
-    def __init__(self, opener: StoreOpener = open_mariadb) -> None:
+    def __init__(self, opener: StoreOpener = open_mariadb, plays_opener: PlayStoreOpener = open_mariadb_plays) -> None:
         self._opener = opener
+        self._plays_opener = plays_opener
 
     def steps(self) -> list[RegisteredStep]:
         """RETURNS: list[RegisteredStep]: The pull and push steps."""
@@ -78,32 +90,83 @@ class WatchedSync:
         ]
 
     def pull(self, context: DeviceStepContext) -> StepResult:
-        """Bring the device's watched list up to date with home.
+        """Bring the device's watched state up to date with home.
 
-        Kodi is stopped first: the addon holds its file open while it runs and
-        writes its in-memory view back, which would undo the merge. It picks
-        the merged rows up — and writes them into Kodi's library — the next
-        time Kodi starts.
+        Everything home holds is read before Kodi is touched, so an
+        unreachable server stops the step with Kodi still running. Kodi is
+        then stopped: it holds both files open and writes its in-memory view
+        back, which would undo the merge. The addon applies its rows to the
+        library, and Kodi draws the plugin ticks, the next time Kodi starts.
 
         **PARAMETERS:**
             `context` (DeviceStepContext): The device, its transport, state and app managers, and resolved config.  <br>
 
         **RETURNS:**
-            `StepResult`: How many movies and episodes the device received.  <br>
+            `StepResult`: How many movies, episodes and plugin plays the device received.  <br>
 
         **RAISES:**
-            `FleetError`: If sync is unconfigured, the home database is unreachable, or the device's file exists but could not be read. Nothing is written to the device in any of those cases.  <br>
+            `FleetError`: If sync is unconfigured, the home database is unreachable, a device file exists but could not be read, or Kodi left a journal beside its database. Nothing is written to the device in any of those cases.  <br>
         """
         settings = _settings(context)
         context.handle.log(f"Reading the home watched list from {settings.host}...")
         home = self._read_home(settings)
+        video_db = _device_video_db(context)
+        home_plays = self._read_home_plays(context, settings, video_db) if video_db else {}
 
-        remote = _remote_path(context)
         identifier = state_spec().identifier_for(context.state.platform)
         context.handle.check_cancelled()
         context.handle.log(f"Stopping {identifier} so it cannot overwrite the merge...")
         context.apps.stop(identifier)
+        if video_db:
+            _refuse_hot_journal(context, _video_path(context, video_db))
 
+        changes = self._pull_addon(context, home)
+        plays = self._pull_plays(context, video_db, home_plays) if video_db else {}
+        return _result(context, "received from home", changes, plays)
+
+    def push(self, context: DeviceStepContext) -> StepResult:
+        """Bring home's watched state up to date with the device.
+
+        Kodi is left running: this only reads the device. What it sends is
+        what Kodi and the addon last wrote to their files, so a play still in
+        progress is not included.
+
+        **PARAMETERS:**
+            `context` (DeviceStepContext): The device, its transport and state manager, and resolved config.  <br>
+
+        **RETURNS:**
+            `StepResult`: How many movies, episodes and plugin plays home received.  <br>
+
+        **RAISES:**
+            `FleetError`: If sync is unconfigured, the home database is unreachable or refused the write, or a device file could not be read.  <br>
+        """
+        settings = _settings(context)
+        changes = self._push_addon(context, settings)
+        video_db = _device_video_db(context)
+        plays: Plays = {}
+        if video_db is None:
+            context.handle.log(f"{context.device.id}'s Kodi has no video database yet; no plays to send.")
+        else:
+            local = context.workspace / f"{video_db}.db"
+            if _fetch(context, _video_path(context, video_db), local):
+                store = open_sqlite_plays(local)
+                try:
+                    travelled = store.read()
+                finally:
+                    store.close()
+                context.handle.check_cancelled()
+                context.handle.log(f"Merging plugin plays into {video_db} at {settings.host}...")
+                home = self._plays_opener(settings, video_db)
+                try:
+                    plays = newer_plays(travelled, home.read())
+                    home.upsert(plays)
+                finally:
+                    home.close()
+        return _result(context, "sent to home", changes, plays)
+
+    def _pull_addon(self, context: DeviceStepContext, home: WatchedList) -> WatchedList:
+        """RETURNS: WatchedList: The addon rows the device took. Its file is rewritten only if something changed, or it had none."""
+        remote = _remote_path(context)
         local = context.workspace / "watchedlist.db"
         existed = _fetch(context, remote, local)
         device = SqliteWatchedStore(local)
@@ -113,44 +176,40 @@ class WatchedSync:
                 device.upsert(changes)
         finally:
             device.close()
+        if changes or not existed:
+            context.handle.check_cancelled()
+            context.transport.exec_ok(f"mkdir -p {shlex.quote(posixpath.dirname(remote))}", effect=Effect.MUTATING)
+            context.transport.put(local, remote, effect=Effect.MUTATING)
+        return changes
 
-        if not changes and existed:
-            return _result(context, "already current with home", changes)
-        context.handle.check_cancelled()
-        context.transport.exec_ok(f"mkdir -p {shlex.quote(posixpath.dirname(remote))}", effect=Effect.MUTATING)
-        context.transport.put(local, remote, effect=Effect.MUTATING)
-        return _result(context, "received from home", changes)
-
-    def push(self, context: DeviceStepContext) -> StepResult:
-        """Bring the home watched list up to date with the device.
-
-        Kodi is left running: this only reads the device. What it sends is
-        what the addon last wrote to its file, so viewing since the addon's
-        last run — at Kodi's start, then on its interval — is not included
-        until that run happens.
-
-        **PARAMETERS:**
-            `context` (DeviceStepContext): The device, its transport and state manager, and resolved config.  <br>
-
-        **RETURNS:**
-            `StepResult`: How many movies and episodes home received.  <br>
-
-        **RAISES:**
-            `FleetError`: If sync is unconfigured, the home database is unreachable or refused the write, or the device's file could not be read.  <br>
-        """
-        settings = _settings(context)
-        remote = _remote_path(context)
-        local = context.workspace / "watchedlist.db"
+    def _pull_plays(self, context: DeviceStepContext, video_db: str, home_plays: Plays) -> Plays:
+        """RETURNS: Plays: The plugin plays the device took. Its database is rewritten only if something changed."""
+        remote = _video_path(context, video_db)
+        local = context.workspace / f"{video_db}.db"
         if not _fetch(context, remote, local):
-            context.handle.log(f"{context.device.id} has no watched-list file yet; nothing to send.")
-            return _result(context, "sent nothing (no file on the device)", WatchedList())
+            return {}
+        device = open_sqlite_plays(local)
+        try:
+            plays = newer_plays(home_plays, device.read())
+            device.upsert(plays)
+        finally:
+            device.close()
+        if plays:
+            context.handle.check_cancelled()
+            context.transport.put(local, remote, effect=Effect.MUTATING)
+        return plays
 
+    def _push_addon(self, context: DeviceStepContext, settings: MariaDbSettings) -> WatchedList:
+        """RETURNS: WatchedList: The addon rows home took; empty when the device has no addon file yet."""
+        local = context.workspace / "watchedlist.db"
+        if not _fetch(context, _remote_path(context), local):
+            context.handle.log(f"{context.device.id} has no watched-list file yet; no library rows to send.")
+            return WatchedList()
         device = SqliteWatchedStore(local)
         try:
             travelled = device.read()
         finally:
             device.close()
-
         context.handle.check_cancelled()
         context.handle.log(f"Merging into the home watched list at {settings.host}...")
         store = self._opener(settings)
@@ -160,7 +219,16 @@ class WatchedSync:
                 store.upsert(changes)
         finally:
             store.close()
-        return _result(context, "sent to home", changes)
+        return changes
+
+    def _read_home_plays(self, context: DeviceStepContext, settings: MariaDbSettings, video_db: str) -> Plays:
+        """RETURNS: Plays: Home's plugin plays, from the schema matching the device's Kodi version."""
+        context.handle.log(f"Reading plugin plays from {video_db} at {settings.host}...")
+        store = self._plays_opener(settings, video_db)
+        try:
+            return store.read()
+        finally:
+            store.close()
 
     def _read_home(self, settings: MariaDbSettings) -> WatchedList:
         """RETURNS: WatchedList: Every row of the home copy. Read before touching the device, so an unreachable server stops the step with Kodi still running."""
@@ -175,6 +243,33 @@ def _settings(context: DeviceStepContext) -> MariaDbSettings:
     """RETURNS: MariaDbSettings: `kodi.watched_sync` from the resolved config — fleet-wide in `fleet.yml`, overridable in a device's `vars.kodi`."""
     kodi = context.config.get(APP_ID)
     return MariaDbSettings.from_mapping(kodi.get("watched_sync") if isinstance(kodi, Mapping) else None)
+
+
+def _device_video_db(context: DeviceStepContext) -> str | None:
+    """RETURNS: str | None: The device's live video database name (``MyVideos131``), or ``None`` before Kodi's first start."""
+    folder = posixpath.join(context.state.state_root(state_spec()), VIDEO_DB_DIR)
+    return video_database(context.transport.exec_ok(f"ls -1 {shlex.quote(folder)}", effect=Effect.READ))
+
+
+def _video_path(context: DeviceStepContext, video_db: str) -> str:
+    """RETURNS: str: The device's video database file."""
+    return posixpath.join(context.state.state_root(state_spec()), VIDEO_DB_DIR, f"{video_db}.db")
+
+
+def _refuse_hot_journal(context: DeviceStepContext, remote: str) -> None:
+    """Stop before rewriting a database Kodi was killed in the middle of writing.
+
+    SQLite replays a leftover `-journal` over the main file at next open. A
+    file rewritten here beside one would have the merge rolled back over it
+    — or worse, a journal applied to pages it no longer matches.
+
+    **RAISES:**
+        `FleetError`: If a journal or WAL file sits beside the database.  <br>
+    """
+    sidecars = " ".join(shlex.quote(remote + suffix) for suffix in ("-journal", "-wal"))
+    found = context.transport.exec_ok(f"ls -1 {sidecars} 2>/dev/null", effect=Effect.READ).strip()
+    if found:
+        raise FleetError(f"{context.device.id}: Kodi left an unfinished write beside {posixpath.basename(remote)}; start and quit Kodi once, then pull again")
 
 
 def _remote_path(context: DeviceStepContext) -> str:
@@ -207,8 +302,8 @@ def _fetch(context: DeviceStepContext, remote: str, local: Path) -> bool:
     return True
 
 
-def _result(context: DeviceStepContext, verb: str, changes: WatchedList) -> StepResult:
+def _result(context: DeviceStepContext, verb: str, changes: WatchedList, plays: Plays) -> StepResult:
     """RETURNS: StepResult: A summary and counts, the same shape for both directions."""
-    summary = f"{context.device.id}: {len(changes.movies)} movie(s), {len(changes.episodes)} episode(s) {verb}"
+    summary = f"{context.device.id}: {len(changes.movies)} movie(s), {len(changes.episodes)} episode(s), {len(plays)} plugin play(s) {verb}"
     context.handle.log(summary)
-    return StepResult(summary=summary, facts={"movies": len(changes.movies), "episodes": len(changes.episodes)})
+    return StepResult(summary=summary, facts={"movies": len(changes.movies), "episodes": len(changes.episodes), "plays": len(plays)})
