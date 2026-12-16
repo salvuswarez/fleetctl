@@ -9,8 +9,11 @@ protocol, handed to the steps through their opener.
 from __future__ import annotations
 
 import dataclasses
+import io
 import posixpath
+import shlex
 import sqlite3
+import tarfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -142,7 +145,7 @@ def test_pull_keeps_trip_viewing_and_adds_what_home_has(device_context: Any, tmp
     merged = _read(tmp_path / "check.db", transport.files[REMOTE])
     assert merged.movies == {1: TRIP_ROW, 2: HOME_ROW}
     assert merged.episodes == {(7, 1, 1): HOME_EPISODE}
-    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0}
+    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0, "library_files": 0}
     assert context.apps.stopped == ["tv.kodi.Kodi"]
 
 
@@ -215,7 +218,7 @@ def test_push_sends_trip_viewing_home_and_keeps_newer_home_rows(device_context: 
     merged = _read(home, home.read_bytes())
     assert merged.movies == {1: TRIP_ROW, 9: newer_at_home}
     assert merged.episodes == {(7, 1, 1): TRIP_EPISODE}
-    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0}
+    assert result.facts == {"movies": 1, "episodes": 1, "plays": 0, "library_files": 0}
     assert context.apps.stopped == []
     assert not [call for call in transport.calls if call.kind == "put"]
 
@@ -228,7 +231,7 @@ def test_push_from_a_device_without_a_file_sends_nothing(device_context: Any, op
     result = WatchedSync(opener).push(_context(device_context, transport))
 
     # Assert
-    assert result.facts == {"movies": 0, "episodes": 0, "plays": 0}
+    assert result.facts == {"movies": 0, "episodes": 0, "plays": 0, "library_files": 0}
 
 
 def test_an_unconfigured_fleet_is_told_what_to_set(device_context: Any, opener: Any) -> None:
@@ -277,12 +280,12 @@ def plays_opener(home_videos: Path) -> Callable[[MariaDbSettings, str], PlayStor
     return _open
 
 
-def _plays(path: Path, payload: bytes | None = None) -> dict[tuple[str, str], PluginPlay]:
+def _plays(path: Path, payload: bytes | None = None, prefixes: tuple[str, ...] = ("plugin://",)) -> dict[tuple[str, str], PluginPlay]:
     if payload is not None:
         path.write_bytes(payload)
     store = open_sqlite_plays(path)
     try:
-        return store.read()
+        return store.read(prefixes)
     finally:
         store.close()
 
@@ -368,7 +371,7 @@ def test_push_sends_the_devices_plugin_plays_home(
 
     # Assert
     assert _plays(home_videos) == {(PLAY_ROOT, MOVIE_URL): TRIP_PLAY, (PLAY_ROOT, EPISODE_URL): TRIP_PLAY}
-    assert result.facts == {"movies": 0, "episodes": 0, "plays": 2}
+    assert result.facts == {"movies": 0, "episodes": 0, "plays": 2, "library_files": 0}
     assert context.apps.stopped == []
 
 
@@ -393,3 +396,118 @@ def test_pull_offers_a_home_library_episode_under_the_url_the_device_menus_use(
     # Assert
     received = _plays(tmp_path / "check.db", transport.files[VIDEO])
     assert received == {(PLAY_ROOT, PLAY_ROOT + "?info=play&tmdb_type=tv&tmdb_id=1000&season=2&episode=1"): PluginPlay(1, "2026-12-14 15:52:30")}
+
+
+# --- The library mirror: home's .strm library rebuilt in the device's folders --
+
+SD_TV = "/run/media/deck/SC400/kodi/Library/TVShows/"
+HOME_TV = "smb://192.168.1.50/Kodi/TVShows/"
+SEASON = "Example Show (2024)/Season 2/"
+TMDBHELPER_SETTINGS = posixpath.join(ROOT, "userdata/addon_data/plugin.video.themoviedb.helper/settings.xml")
+LIBRARY_SCRIPT = {**VIDEO_SCRIPT, f"test -f {TMDBHELPER_SETTINGS} && echo present": "present\n"}
+SETTINGS_XML = f'<settings version="2"><setting id="tvshows_library">{SD_TV}</setting><setting id="movies_library" default="true"></setting></settings>'
+LIBRARY_PLAY = PluginPlay(1, "2026-12-14 15:52:30")
+
+
+def _home_library(path: Path) -> None:
+    """Home's TV source and two episodes of one show, the first watched."""
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "INSERT INTO path (idPath, strPath, strContent, strScraper, strSettings, scanRecursive, useFolderNames) "
+        "VALUES (1, ?, 'tvshows', 'metadata.tvshows.themoviedb.org.python', '<settings version=\"2\"/>', 0, 0)",
+        (HOME_TV,),
+    )
+    connection.execute("INSERT INTO path (idPath, strPath) VALUES (2, ?)", (HOME_TV + SEASON,))
+    connection.execute("INSERT INTO files (idFile, idPath, strFilename, playCount, lastPlayed) VALUES (1, 2, 'S02E01 - Pilot.strm', 1, '2026-12-14 15:52:30')")
+    connection.execute("INSERT INTO files (idFile, idPath, strFilename) VALUES (2, 2, 'S02E02 - Next.strm')")
+    connection.execute("INSERT INTO episode (idFile, c12, c13, idShow) VALUES (1, '2', '1', 56)")
+    connection.execute("INSERT INTO episode (idFile, c12, c13, idShow) VALUES (2, '2', '2', 56)")
+    connection.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (56, 'tvshow', '1000', 'tmdb')")
+    connection.commit()
+    connection.close()
+
+
+def test_pull_writes_homes_library_into_the_devices_library_folder(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    _home_library(home_videos)
+    files = {VIDEO: video_bytes(tmp_path / "seed-videos.db", {}), TMDBHELPER_SETTINGS: SETTINGS_XML.encode()}
+    transport = FileTransport(responses=LIBRARY_SCRIPT, files=files)
+
+    # Act
+    result = WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    archive = tarfile.open(fileobj=io.BytesIO(transport.files[SD_TV + ".fleetctl-library.tar"]))
+    assert set(archive.getnames()) == {"Example Show (2024)/tvshow.nfo", SEASON + "S02E01 - Pilot.strm", SEASON + "S02E02 - Next.strm"}
+    strm = archive.extractfile(SEASON + "S02E01 - Pilot.strm")
+    assert strm is not None and strm.read().decode() == PLAY_ROOT + "?info=play&tmdb_type=tv&islocal=True&tmdb_id=1000&season=2&episode=1"
+    assert (
+        f"tar -xf {shlex.quote(SD_TV + '.fleetctl-library.tar')} -C {shlex.quote(SD_TV)} && rm -f {shlex.quote(SD_TV + '.fleetctl-library.tar')}"
+        in transport.commands()
+    )
+    assert result.facts["library_files"] == 3
+
+
+def test_pull_registers_the_folder_and_marks_its_files_watched_before_any_scan(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    """Kodi's scanner reuses an existing `files` row, so the episode arrives in the library already ticked."""
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    _home_library(home_videos)
+    files = {VIDEO: video_bytes(tmp_path / "seed-videos.db", {}), TMDBHELPER_SETTINGS: SETTINGS_XML.encode()}
+    transport = FileTransport(responses=LIBRARY_SCRIPT, files=files)
+
+    # Act
+    WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    check = tmp_path / "check.db"
+    check.write_bytes(transport.files[VIDEO])
+    connection = sqlite3.connect(check)
+    assert connection.execute("SELECT strContent, strScraper FROM path WHERE strPath = ?", (SD_TV,)).fetchone() == (
+        "tvshows",
+        "metadata.tvshows.themoviedb.org.python",
+    )
+    connection.close()
+    assert _plays(check, prefixes=(SD_TV,)) == {(SD_TV + SEASON, "S02E01 - Pilot.strm"): LIBRARY_PLAY}
+
+
+def test_pull_writes_no_library_to_a_device_whose_tmdbhelper_writes_to_a_share(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    _home_library(home_videos)
+    share = SETTINGS_XML.replace(SD_TV, HOME_TV).encode()
+    transport = FileTransport(responses=LIBRARY_SCRIPT, files={VIDEO: video_bytes(tmp_path / "seed-videos.db", {}), TMDBHELPER_SETTINGS: share})
+
+    # Act
+    result = WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    assert not [call for call in transport.calls if call.kind == "put" and call.argument.endswith(".tar")]
+    assert result.facts["library_files"] == 0
+
+
+def test_push_carries_library_viewing_onto_the_same_file_at_home_and_nothing_else(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    """A row for a file home lacks would be a `files` row no library item points at."""
+    # Arrange
+    _home_library(home_videos)
+    trip = PluginPlay(1, "2026-12-20 20:00:00")
+    device_videos = video_bytes(tmp_path / "seed-videos.db", {(SD_TV + SEASON, "S02E02 - Next.strm"): trip, (SD_TV + SEASON, "S02E09 - Unknown.strm"): trip})
+    transport = FileTransport(responses=LIBRARY_SCRIPT, files={VIDEO: device_videos, TMDBHELPER_SETTINGS: SETTINGS_XML.encode()})
+
+    # Act
+    WatchedSync(opener, plays_opener).push(_context(device_context, transport))
+
+    # Assert
+    at_home = _plays(home_videos, prefixes=(HOME_TV,))
+    assert at_home[(HOME_TV + SEASON, "S02E02 - Next.strm")] == trip
+    assert (HOME_TV + SEASON, "S02E09 - Unknown.strm") not in at_home
+    assert sqlite3.connect(home_videos).execute("SELECT COUNT(*) FROM files").fetchone() == (2,)

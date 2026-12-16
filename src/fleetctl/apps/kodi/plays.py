@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import parse_qs, urlsplit
 
+from fleetctl.apps.kodi.library import MOVIES, TVSHOWS, HomeLibrary, LibraryFile, LibrarySource, episode_file, movie_file
 from fleetctl.core.errors import FleetError
 
 # Kodi's databases, relative to its profile root.
@@ -63,7 +64,27 @@ _READ = (
     "b.timeInSeconds, b.totalTimeInSeconds, b.player, b.playerState "
     "FROM files f JOIN path p ON p.idPath = f.idPath "
     "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1 "
-    "WHERE p.strPath LIKE 'plugin://%' AND (f.playCount > 0 OR b.idBookmark IS NOT NULL)"
+    "WHERE ({prefixes}) AND (f.playCount > 0 OR b.idBookmark IS NOT NULL)"
+)
+
+PLUGIN_ROOT = "plugin://"
+
+# The scanned library folders, and every `.strm` under them with the TMDb id
+# of its show or film and its watched state.
+_LIBRARY_SOURCES = (
+    "SELECT strPath, strContent, strScraper, strSettings, scanRecursive, useFolderNames FROM path " "WHERE strContent IN ('tvshows', 'movies') ORDER BY idPath"
+)
+_LIBRARY_EPISODE_FILES = (
+    "SELECT p.strPath, f.strFilename, u.value, e.c12, e.c13, f.playCount, f.lastPlayed, b.timeInSeconds, b.totalTimeInSeconds, b.player, b.playerState "
+    "FROM episode e JOIN files f ON f.idFile = e.idFile JOIN path p ON p.idPath = f.idPath "
+    "JOIN uniqueid u ON u.media_id = e.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb' "
+    "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1"
+)
+_LIBRARY_MOVIE_FILES = (
+    "SELECT p.strPath, f.strFilename, u.value, NULL, NULL, f.playCount, f.lastPlayed, b.timeInSeconds, b.totalTimeInSeconds, b.player, b.playerState "
+    "FROM movie m JOIN files f ON f.idFile = m.idFile JOIN path p ON p.idPath = f.idPath "
+    "JOIN uniqueid u ON u.media_id = m.idMovie AND u.media_type = 'movie' AND u.type = 'tmdb' "
+    "LEFT JOIN bookmark b ON b.idFile = f.idFile AND b.type = 1"
 )
 
 
@@ -183,11 +204,17 @@ def newer_plays(source: Plays, target: Plays) -> Plays:
 class PlayStore(Protocol):
     """The plugin-playback rows of one Kodi video database."""
 
-    def read(self) -> Plays:
-        """RETURNS: Plays: Every played or part-played `plugin://` row."""
+    def read(self, prefixes: tuple[str, ...] = (PLUGIN_ROOT,)) -> Plays:
+        """RETURNS: Plays: Every played or part-played row under a folder starting with one of `prefixes`; `plugin://` by default."""
 
     def read_library_as_tmdbhelper(self) -> Plays:
         """RETURNS: Plays: Watched or part-watched library episodes and movies, keyed by TMDbHelper's play URL for each."""
+
+    def read_library(self) -> HomeLibrary:
+        """RETURNS: HomeLibrary: The scanned library folders and every `.strm` episode and film under them."""
+
+    def register_source(self, source: LibrarySource) -> bool:
+        """RETURNS: bool: Whether `source`'s folder had to be added or its scraping settings changed."""
 
     def upsert(self, changes: Plays) -> None:
         """Write `changes` in one transaction.
@@ -221,9 +248,12 @@ class KodiPlayStore:
         self._connection = connection
         self._p = placeholder
 
-    def read(self) -> Plays:
-        """RETURNS: Plays: Every played or part-played `plugin://` row. A file with two resume rows keeps the last one read."""
-        rows = self._fetch(_READ)
+    def read(self, prefixes: tuple[str, ...] = (PLUGIN_ROOT,)) -> Plays:
+        """RETURNS: Plays: Every played or part-played row under a folder starting with one of `prefixes`. A file with two resume rows keeps the last one read."""
+        if not prefixes:
+            return {}
+        clause = " OR ".join(f"p.strPath LIKE {self._p}" for _ in prefixes)
+        rows = self._fetch(_READ.format(prefixes=clause), tuple(prefix + "%" for prefix in prefixes))
         plays: Plays = {}
         for path, filename, count, last_played, seconds, total, player, state in rows:
             resume = None if seconds is None else Resume(float(seconds), float(total or 0), str(player or ""), str(state or ""))
@@ -247,6 +277,76 @@ class KodiPlayStore:
             resume = None if seconds is None else Resume(float(seconds), float(total or 0), str(player or ""), str(state or ""))
             rows.append({tmdbhelper_key(tmdb_id, season_no, episode_no): PluginPlay(int(count or 0), str(last_played or ""), resume)})
         return newest(*rows)
+
+    def read_library(self) -> HomeLibrary:
+        """The library as TMDbHelper's export laid it out, ready to rebuild elsewhere.
+
+        Only `.strm` files are described: a real video file cannot be
+        recreated from the database. An item without a TMDb id is skipped,
+        since its `.strm` could not name what to play.
+
+        **RETURNS:**
+            `HomeLibrary`: The first scanned folder of each kind, and every rebuildable file under any of them.  <br>
+        """
+        roots: dict[str, list[LibrarySource]] = {TVSHOWS: [], MOVIES: []}
+        for path, content, scraper, settings, recursive, folder_names in self._fetch(_LIBRARY_SOURCES):
+            roots[str(content)].append(
+                LibrarySource(str(content), str(path), str(scraper or ""), str(settings or ""), int(recursive or 0), int(folder_names or 0))
+            )
+        library = HomeLibrary(sources={content: found[0] for content, found in roots.items() if found})
+        for content, query in ((TVSHOWS, _LIBRARY_EPISODE_FILES), (MOVIES, _LIBRARY_MOVIE_FILES)):
+            for path, filename, tmdb, season, episode, count, last_played, seconds, total, player, state in self._fetch(query):
+                tmdb_id = _int_or_none(tmdb)
+                if tmdb_id is None:
+                    continue
+                resume = None if seconds is None else Resume(float(seconds), float(total or 0), str(player or ""), str(state or ""))
+                play = PluginPlay(int(count or 0), str(last_played or ""), resume) if count or resume else None
+                item = next(
+                    (found for source in roots[content] if (found := _library_file(source, str(path), str(filename), tmdb_id, season, episode, play))), None
+                )
+                if item is not None:
+                    library.files.append(item)
+        return library
+
+    def register_source(self, source: LibrarySource) -> bool:
+        """Make a folder a scanned library source, the way Kodi's "Set content" does.
+
+        Kodi keeps what a folder holds and how to scrape it on that folder's
+        `path` row, not in `sources.xml`. The hash is cleared so the next scan
+        reads the folder rather than trusting an old fingerprint of it.
+
+        **PARAMETERS:**
+            `source` (LibrarySource): The folder and the scraping to register.  <br>
+
+        **RETURNS:**
+            `bool`: Whether anything was written. Nothing is when the row already matches.  <br>
+
+        **RAISES:**
+            `FleetError`: If the database refused the write.  <br>
+        """
+        cursor = self._connection.cursor()
+        values = (source.content, source.scraper, source.settings, source.scan_recursive, source.use_folder_names)
+        try:
+            cursor.execute(
+                f"SELECT idPath, strContent, strScraper, strSettings, scanRecursive, useFolderNames FROM path WHERE strPath = {self._p} ORDER BY idPath LIMIT 1",
+                (source.root,),
+            )
+            row = cursor.fetchone()
+            if row and tuple(row[1:]) == values:
+                return False
+            id_path = int(row[0]) if row else self._path_id(cursor, source.root)
+            cursor.execute(
+                f"UPDATE path SET strContent = {self._p}, strScraper = {self._p}, strSettings = {self._p}, scanRecursive = {self._p}, "
+                f"useFolderNames = {self._p}, strHash = NULL, noUpdate = 0, exclude = 0 WHERE idPath = {self._p}",
+                (*values, id_path),
+            )
+            self._connection.commit()
+            return True
+        except Exception as exc:  # sqlite3 and PyMySQL share no error base class
+            self._connection.rollback()
+            raise FleetError(f"Could not register the library folder {source.root}: {exc}") from exc
+        finally:
+            cursor.close()
 
     def upsert(self, changes: Plays) -> None:
         """Write `changes` in one transaction, rolled back whole on failure.
@@ -304,10 +404,10 @@ class KodiPlayStore:
         )
         return int(cursor.lastrowid)
 
-    def _fetch(self, query: str) -> list[tuple[Any, ...]]:
+    def _fetch(self, query: str, parameters: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
         cursor = self._connection.cursor()
         try:
-            cursor.execute(query)
+            cursor.execute(query, parameters)
             return list(cursor.fetchall())
         except Exception as exc:  # sqlite3 and PyMySQL share no error base class
             raise FleetError(f"Could not read Kodi's play records: {exc}") from exc
@@ -362,6 +462,16 @@ def video_database(listing: str) -> str | None:
     """
     found = [(int(match.group(2)), match.group(1)) for line in listing.splitlines() if (match := _VIDEO_DB.match(line.strip()))]
     return max(found)[1] if found else None
+
+
+def _library_file(source: LibrarySource, path: str, filename: str, tmdb: int, season: Any, episode: Any, play: PluginPlay | None) -> LibraryFile | None:
+    """RETURNS: LibraryFile | None: The file described under `source`, or ``None`` when it is not a rebuildable file there."""
+    if source.content == MOVIES:
+        return movie_file(source, path, filename, tmdb, play)
+    season_no, episode_no = _int_or_none(season), _int_or_none(episode)
+    if season_no is None or episode_no is None:
+        return None
+    return episode_file(source, path, filename, tmdb, season_no, episode_no, play)
 
 
 def _number(query: dict[str, list[str]], name: str) -> int | None:
