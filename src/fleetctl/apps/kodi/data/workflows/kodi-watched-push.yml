@@ -1,0 +1,17 @@
+name: kodi-watched-push
+description: >
+  Merge each Steam Deck's Kodi watched list back into the home MariaDB copy,
+  so the rest of the fleet sees what was watched away from home. Run after a
+  trip, and before any redeploy — a deploy replaces the Deck's profile,
+  including the file this reads. Never deletes a row, and a newer row at home
+  beats the Deck's.
+
+steps:
+  - id: push
+    use: kodi.watched_push
+    targets:
+      tags: [kodi]
+      type: steamdeck
+    # One at a time: every device writes the same home database.
+    concurrency: 1
+    on_error: continue

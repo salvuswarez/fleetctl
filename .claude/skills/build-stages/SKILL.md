@@ -1,6 +1,6 @@
 ---
 name: build-stages
-description: The S0–S8 build stages, what each contains, its exit criterion, and what is done so far. Use when starting work, deciding whether something is in scope yet, or checking whether a prerequisite stage has landed.
+description: The S0–S9 build stages, what each contains, its exit criterion, and what is done so far. Use when starting work, deciding whether something is in scope yet, or checking whether a prerequisite stage has landed.
 ---
 
 # Build Stages
@@ -20,6 +20,7 @@ description: The S0–S8 build stages, what each contains, its exit criterion, a
 | **S6** | MCP adapter | An agent completes `kodi-refresh` with per-step approval, fully audited | ✅ done |
 | **S7** | HA cutover | Live panel runs on `fleetctl`; `firestick_manager` archived | ✅ done (2026-08-06) |
 | **S8** | Later | `linux_host` + SSH; HTTP API if a consumer appears; `fleet.lock` | 🟡 in progress — SSH slice only |
+| **S9** | Watched-list sync | `kodi.watched_pull` then `kodi.watched_push` round-trip a watched mark between the home MariaDB and a Deck on real hardware, losing no row on either side | 🟡 in progress — code and tests landed, not yet run on hardware |
 
 ## S8 in progress — what has landed and what has not
 
@@ -68,6 +69,32 @@ space — through generic sysfs and `df -kP` readers in `packs/posix/actions.py`
 populates (`charge_*` or `energy_*`, whether `cycle_count` exists) is
 unmeasured. Run `steamdeck.check` against a live Deck and replace the
 verification note in `packs/steamdeck/data/health.yml` with what it reported.
+
+## S9 — watched-list sync
+
+Added by the owner on 2026-12-16. The Deck's Kodi runs with no home-network
+dependency (`deck.yml` strips `<videodatabase>` and sets
+`service.watchedlist` to local-file mode), so its watched history drifts from
+the rest of the fleet's and is wiped by every redeploy. S9 closes that gap
+**on demand**, never as a live connection: Kodi on the Deck stays offline.
+
+- `kodi.watched_pull` merges the home MariaDB `WatchedList` database into the
+  device's local `service.watchedlist` file. Run before travel, and after a
+  redeploy.
+- `kodi.watched_push` merges the device's file back into MariaDB. Run after
+  travel, and **before any redeploy**: a deploy replaces `userdata/` wholesale,
+  including the file holding travel viewing that has not been pushed.
+
+Both use the add-on's own conflict rule — per movie or episode, the newer
+`lastChange` wins — so they are safe in either order and never delete a row.
+They work on the add-on's database, never Kodi's `MyVideos*.db`: the add-on
+reconciles its file with Kodi's library on its next run, which keeps fleetctl
+out of Kodi's version-specific schema.
+
+**Unverified until a live run:** that the home installs and the Deck key
+episodes by the same show id (the add-on uses whatever id the library's
+scraper recorded; the Deck's library comes from TMDb Helper `.strm` files), and
+that the add-on applies a pulled row to Kodi's library at its next start.
 
 ## Six decisions that were open before S1 — five now settled
 

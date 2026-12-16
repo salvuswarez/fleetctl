@@ -50,6 +50,10 @@ kodi = "fleetctl.apps.kodi.pack:KodiApp"
 mcp = [
     "mcp>=1.2",
 ]
+# Watched-list sync with a home MariaDB (kodi.watched_pull / kodi.watched_push).
+watched = [
+    "pymysql>=1.1",
+]
 
 [dependency-groups]
 dev = [

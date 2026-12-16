@@ -124,6 +124,25 @@ Absent entirely → permissive: every actor may run every step, nothing needs ap
 
 A `mutating`/`destructive` step's effect is what `confirm:` and `deny:` key off — see `fleetctl steps` for every step's declared effect, and [`safety.md`](safety.md) for how a `confirm` verdict is satisfied on the CLI (`--approve`) versus through the agent toolkit (raises `ApprovalRequired`, which a caller must catch and re-call).
 
+<div style="margin-top: 52px; margin-left: 10px; color: #7986cb; font-size: 10.5px; font-weight: 700; letter-spacing: 2px; line-height: 1;">&#9642; REFERENCE &middot; fleet.yml Field</div>
+<h3 style="margin-top: 4px; margin-left: 10px;">`kodi.watched_sync`</h3>
+
+<div align="left" style="position: relative; z-index: 1; margin-left: 10px; margin-bottom: -10px;"><img src="assets/lang-yaml.svg" height="18"/></div>
+
+```yaml
+kodi:
+  watched_sync:
+    host: 192.168.1.50
+    port: 3306                # optional
+    database: WatchedList     # optional; the watched-list addon's default
+    user: !ref env:WATCHEDLIST_USER
+    password: !ref env:WATCHEDLIST_PASS
+```
+
+Where the home copy of the `service.watchedlist` addon's database lives. Read only by `kodi.watched_pull` (home → device) and `kodi.watched_push` (device → home), shipped as the `kodi-watched-pull` and `kodi-watched-push` workflows targeting Steam Decks. fleetctl connects to the database itself and copies the addon's file to and from the device over SSH, so the device never holds this address or password and its Kodi keeps working away from home.
+
+Both steps merge with the addon's own rule — per movie or episode, the newer change wins — and never delete a row, so either can run at any time. Run **push before a redeploy**: a deploy replaces the device's profile, including the file holding unsent travel viewing. Needs the optional extra: `pip install 'fleetctl[watched]'`. A device can override any field under its own `vars.kodi.watched_sync`.
+
 <br/>
 
 <hr style="border: 0; border-top: 1px solid rgba(100, 116, 139, 0.35); margin: 24px 0;"/>

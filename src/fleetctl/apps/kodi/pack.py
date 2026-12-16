@@ -20,6 +20,7 @@ from fleetctl.apps.kodi.transforms.hub_layout import DEFAULT_LAYOUT, ApplyHubLay
 from fleetctl.apps.kodi.transforms.settings import ApplySettings
 from fleetctl.apps.kodi.transforms.sources import AddVideoSources, RemoveNetworkSources
 from fleetctl.apps.kodi.transforms.view_types import ApplyViewTypes
+from fleetctl.apps.kodi.watched_sync import WatchedSync
 from fleetctl.core.errors import FleetError
 from fleetctl.core.registry import RegisteredStep
 from fleetctl.core.workflow.step import ProfileTransform
@@ -198,4 +199,5 @@ class KodiApp:
             RegisteredStep(spec=health.CHECK, run=health.check, provider=APP_ID),
             RegisteredStep(spec=launch.LAUNCH, run=launch.launch, provider=APP_ID),
             RegisteredStep(spec=caches.TRIM_CACHES, run=caches.trim_caches, provider=APP_ID),
+            *WatchedSync().steps(),
         ]
