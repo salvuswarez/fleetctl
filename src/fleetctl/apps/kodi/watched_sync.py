@@ -26,7 +26,16 @@ import shlex
 from pathlib import Path
 from typing import Mapping
 
-from fleetctl.apps.kodi.plays import VIDEO_DB_DIR, Plays, PlayStoreOpener, newer_plays, open_sqlite_plays, video_database
+from fleetctl.apps.kodi.plays import (
+    VIDEO_DB_DIR,
+    Plays,
+    PlayStoreOpener,
+    newer_plays,
+    newest,
+    open_sqlite_plays,
+    umbrella_as_tmdbhelper,
+    video_database,
+)
 from fleetctl.apps.kodi.spec import APP_ID, state_spec
 from fleetctl.apps.kodi.watched import (
     ADDON_DB,
@@ -222,13 +231,17 @@ class WatchedSync:
         return changes
 
     def _read_home_plays(self, context: DeviceStepContext, settings: MariaDbSettings, video_db: str) -> Plays:
-        """RETURNS: Plays: Home's plugin plays, from the schema matching the device's Kodi version."""
+        """RETURNS: Plays: Home's plugin plays from the schema matching the device's Kodi version, plus its library and Umbrella plays re-keyed as TMDbHelper plays."""
         context.handle.log(f"Reading plugin plays from {video_db} at {settings.host}...")
         store = self._plays_opener(settings, video_db)
         try:
-            return store.read()
+            plays = store.read()
+            library = store.read_library_as_tmdbhelper()
         finally:
             store.close()
+        # The device's menus look ticks up by TMDbHelper's URL, so everything
+        # home watched another way is also offered under that URL.
+        return newest(plays, umbrella_as_tmdbhelper(plays), library)
 
     def _read_home(self, settings: MariaDbSettings) -> WatchedList:
         """RETURNS: WatchedList: Every row of the home copy. Read before touching the device, so an unreachable server stops the step with Kodi still running."""

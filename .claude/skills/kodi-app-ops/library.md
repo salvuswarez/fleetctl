@@ -36,7 +36,10 @@ provider is never a library item. Kodi records it as a `files` row keyed by the 
 URL (plus a type-1 `bookmark` for resume), in `MyVideos<N>` — on MariaDB for the home fleet. The
 `service.watchedlist` addon reconciles library items only and never sees these. So "watchedlist synced
 and nothing changed" on the Deck is expected: its library is empty, and the ticks that matter come from
-the plugin rows. Home's addon schema is `watchedlist` (lowercase); `WatchedList`, the addon default, is
+the plugin rows. Kodi looks a tick up by the **exact** URL, and TMDbHelper's menus use
+`plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=tv&tmdb_id=<show>&season=<s>&episode=<e>`
+(`tmdb_type=movie&tmdb_id=<id>` for a film) — so a library-less device ticks nothing watched from the
+library or through Umbrella unless it is re-keyed onto that URL, which `kodi.watched_pull` does. Home's addon schema is `watchedlist` (lowercase); `WatchedList`, the addon default, is
 refused as an unknown database. When a new capture gains another
 network reference, the test that guards this is `tests/unit/apps/test_kodi_local_only.py`; extend
 its fixture from a real build, not from memory.
