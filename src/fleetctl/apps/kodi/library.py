@@ -27,7 +27,6 @@ from __future__ import annotations
 import io
 import posixpath
 import tarfile
-import time
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -43,6 +42,12 @@ _ROOT_SETTINGS = {TVSHOWS: "tvshows_library", MOVIES: "movies_library"}
 
 _EPISODE_STRM = "plugin://plugin.video.themoviedb.helper/?info=play&tmdb_type=tv&islocal=True&tmdb_id={tmdb}&season={season}&episode={episode}"
 _MOVIE_STRM = "plugin://plugin.video.themoviedb.helper/?info=play&tmdb_id={tmdb}&tmdb_type=movie&islocal=True"
+
+# Every file is stamped with this one time. Each file's contents follow from
+# its ids alone, so a rebuilt file is the same file; stamped "now", every pull
+# changed every folder's fingerprint and Kodi rechecked the whole library at
+# its next start.
+STABLE_MTIME = 946684800  # 2000-01-01T00:00:00Z
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +169,8 @@ def tar_bytes(files: dict[str, str]) -> bytes:
 
     GNU rather than PAX, the house rule for anything a device's `tar`
     extracts: long names in PAX headers are what a set-top `tar` cannot read.
+    Every member carries `STABLE_MTIME`, so the archive for an unchanged
+    library is byte-identical from one pull to the next.
 
     **PARAMETERS:**
         `files` (dict[str, str]): Relative path to text contents.  <br>
@@ -172,12 +179,11 @@ def tar_bytes(files: dict[str, str]) -> bytes:
         `bytes`: The archive.  <br>
     """
     buffer = io.BytesIO()
-    now = int(time.time())
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.GNU_FORMAT) as archive:
         for name in sorted(files):
             payload = files[name].encode("utf-8")
             info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(payload), 0o644, now
+            info.size, info.mode, info.mtime = len(payload), 0o644, STABLE_MTIME
             archive.addfile(info, io.BytesIO(payload))
     return buffer.getvalue()
 

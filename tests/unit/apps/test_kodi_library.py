@@ -18,6 +18,7 @@ import pytest
 
 from fleetctl.apps.kodi.library import (
     MOVIES,
+    STABLE_MTIME,
     TVSHOWS,
     HomeLibrary,
     LibrarySource,
@@ -218,3 +219,17 @@ def test_read_with_prefixes_returns_library_rows_and_not_plugin_ones(tmp_path: P
 
     # Assert
     assert found == {(SD_TV + "Example Show (2024)/Season 2/", "S02E01 - Pilot.strm"): WATCHED}
+
+
+def test_an_unchanged_library_packs_to_the_same_bytes_with_a_fixed_time() -> None:
+    """Stamped "now", every pull changed every folder and Kodi rescanned the whole library at its next start."""
+    # Arrange
+    files = {"Example Show (2024)/Season 1/S01E01 - A.strm": "plugin://example"}
+
+    # Act
+    first = tar_bytes(files)
+    archive = tarfile.open(fileobj=io.BytesIO(first))
+
+    # Assert
+    assert archive.getmember("Example Show (2024)/Season 1/S01E01 - A.strm").mtime == STABLE_MTIME
+    assert tar_bytes(files) == first

@@ -445,7 +445,7 @@ def test_pull_writes_homes_library_into_the_devices_library_folder(
     strm = archive.extractfile(SEASON + "S02E01 - Pilot.strm")
     assert strm is not None and strm.read().decode() == PLAY_ROOT + "?info=play&tmdb_type=tv&islocal=True&tmdb_id=1000&season=2&episode=1"
     assert (
-        f"tar -xf {shlex.quote(SD_TV + '.fleetctl-library.tar')} -C {shlex.quote(SD_TV)} && rm -f {shlex.quote(SD_TV + '.fleetctl-library.tar')}"
+        f"tar --skip-old-files -xf {shlex.quote(SD_TV + '.fleetctl-library.tar')} -C {shlex.quote(SD_TV)} && rm -f {shlex.quote(SD_TV + '.fleetctl-library.tar')}"
         in transport.commands()
     )
     assert result.facts["library_files"] == 3
