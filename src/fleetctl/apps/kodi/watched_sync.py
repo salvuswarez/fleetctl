@@ -305,9 +305,12 @@ def _device_library_roots(context: DeviceStepContext) -> dict[str, str]:
 def _mirror_library(context: DeviceStepContext, library: HomeLibrary, roots: dict[str, str]) -> int:
     """Write home's `.strm` tree into the device's library folders.
 
-    One archive per folder, extracted over what is there: files are added
-    or rewritten, never removed, so anything the device's own TMDbHelper
-    added stays.
+    One archive per folder. Only files the folder lacks are written:
+    `--skip-old-files` leaves an existing one untouched, so a folder whose
+    show gained no episode keeps its modification time and Kodi's fast
+    scan passes over it. Nothing is removed, so anything the device's own
+    TMDbHelper added stays. Needs GNU `tar` 1.28 or later, which a device
+    with a local library folder (a Linux host) has.
 
     **RETURNS:**
         `int`: How many files were written.  <br>
@@ -324,7 +327,9 @@ def _mirror_library(context: DeviceStepContext, library: HomeLibrary, roots: dic
         remote = posixpath.join(root, ".fleetctl-library.tar")
         context.transport.exec_ok(f"mkdir -p {shlex.quote(root)}", effect=Effect.MUTATING)
         context.transport.put(archive, remote, effect=Effect.MUTATING)
-        context.transport.exec_ok(f"tar -xf {shlex.quote(remote)} -C {shlex.quote(root)} && rm -f {shlex.quote(remote)}", effect=Effect.MUTATING)
+        context.transport.exec_ok(
+            f"tar --skip-old-files -xf {shlex.quote(remote)} -C {shlex.quote(root)} && rm -f {shlex.quote(remote)}", effect=Effect.MUTATING
+        )
         written += len(files)
     return written
 
