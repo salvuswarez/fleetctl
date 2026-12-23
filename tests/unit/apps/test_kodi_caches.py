@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+import pytest
+
 from fleetctl.apps.kodi.caches import CACHE_GLOBS, CACHE_PATHS, TRIM_CACHES, trim_caches
 from fleetctl.apps.kodi.spec import CAPTURE_EXCLUDE
 from fleetctl.core.effects import Effect
+from fleetctl.core.errors import FleetError
 from fleetctl.core.transport.fake import FakeTransport
 
 ROOT = "/sdcard/Android/data/org.xbmc.kodi/files/.kodi"
@@ -137,3 +140,17 @@ def test_reclaimed_space_is_reported(device_context: Any) -> None:
     # Assert
     assert "reclaimed_bytes" in result.facts
     assert result.facts["free_bytes"] == transport.free_space
+
+
+@pytest.mark.parametrize("configured", [["temp", "/sdcard/DCIM"], ["temp", "../../other.app"], ["temp", ""], ["temp", "."], ["temp", 7], "temp"])
+def test_a_cache_path_outside_the_profile_deletes_nothing(device_context: Any, configured: object) -> None:
+    """Each path becomes an `rm -rf`, and joining an absolute one drops the
+    profile root it was joined to. Checked before the first deletion."""
+    # Arrange
+    transport = FakeTransport(responses=_present(("temp",)))
+    context = replace(device_context(transport), config={"cache_paths": configured})
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="cache_paths"):
+        trim_caches(context)
+    assert transport.commands() == []

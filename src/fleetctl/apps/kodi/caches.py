@@ -6,7 +6,7 @@ import logging
 import posixpath
 import shlex
 
-from fleetctl.apps.kodi.spec import APP_ID, CAPTURE_EXCLUDE, state_spec
+from fleetctl.apps.kodi.spec import APP_ID, CAPTURE_EXCLUDE, profile_paths, state_spec
 from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec
 
@@ -43,9 +43,12 @@ def trim_caches(context: DeviceStepContext) -> StepResult:
 
     **RETURNS:**
         `StepResult`: What was removed and how much space came back.  <br>
+
+    **RAISES:**
+        `FleetError`: If `cache_paths` names anything outside the profile. Nothing is deleted in that case.  <br>
     """
     root = context.state.state_root(state_spec())
-    paths = tuple(context.config.get("cache_paths") or CACHE_PATHS)
+    paths = profile_paths("cache_paths", context.config.get("cache_paths") or CACHE_PATHS)
 
     before = context.transport.free_bytes(root)
     context.handle.log(f"Clearing {len(paths)} cache path(s) under {root}...")
