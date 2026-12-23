@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from fleetctl.apps.kodi import abi
-from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE, PROFILE_MEMBERS, state_spec
+from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE, PROFILE_MEMBERS, profile_paths, state_spec
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.store import require_kind
 from fleetctl.core.effects import Capability, Effect
@@ -398,9 +398,7 @@ def _verify_archive(path: Path) -> None:
 def state_spec_for(config: Mapping[str, Any]) -> AppStateSpec:
     """Kodi's state spec, honouring any configured exclusions.
 
-    Every exclusion is deleted from the live device and may come from a
-    caller's parameters, so each must stay inside the profile. Joining an
-    absolute path discards the profile root, and an empty one names the root.
+    Every exclusion is deleted from the live device; see `profile_paths`.
 
     **PARAMETERS:**
         `config` (Mapping[str, Any]): Resolved step config. May supply `capture_exclude`.  <br>
@@ -414,11 +412,4 @@ def state_spec_for(config: Mapping[str, Any]) -> AppStateSpec:
     configured = config.get("capture_exclude")
     if configured is None:
         return state_spec()
-    if not isinstance(configured, (list, tuple)):
-        raise FleetError(f"capture_exclude must be a list of paths, got {configured!r}")
-    for entry in configured:
-        parts = str(entry).split("/")
-        # An empty part covers the empty string, a leading slash and a doubled one.
-        if not isinstance(entry, str) or any(part.strip() in ("", ".", "..") for part in parts):
-            raise FleetError(f"capture_exclude entry {entry!r} must be a relative path inside the profile")
-    return state_spec(exclude=tuple(configured))
+    return state_spec(exclude=profile_paths("capture_exclude", configured))

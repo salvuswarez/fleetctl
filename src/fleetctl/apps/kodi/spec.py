@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from fleetctl.core.errors import FleetError
 from fleetctl.core.state import AppStateSpec
 
 APP_ID = "kodi"
@@ -72,3 +75,29 @@ def state_spec(*, exclude: tuple[str, ...] = CAPTURE_EXCLUDE) -> AppStateSpec:
         members=PROFILE_MEMBERS,
         exclude=exclude,
     )
+
+
+def profile_paths(key: str, configured: Any) -> tuple[str, ...]:
+    """Check configured paths that a step will delete from a live profile.
+
+    They may come from a caller's parameters, so each must stay inside the
+    profile. Joining an absolute path discards the profile root, and an empty
+    one names the root.
+
+    **PARAMETERS:**
+        `key` (str): The config key they came from, for the error.  <br>
+        `configured` (Any): What was configured.  <br>
+
+    **RETURNS:**
+        `tuple[str, ...]`: The paths, unchanged.  <br>
+
+    **RAISES:**
+        `FleetError`: If it is not a list of relative paths below the profile root.  <br>
+    """
+    if not isinstance(configured, (list, tuple)):
+        raise FleetError(f"{key} must be a list of paths, got {configured!r}")
+    for entry in configured:
+        # An empty part covers the empty string, a leading slash and a doubled one.
+        if not isinstance(entry, str) or any(part.strip() in ("", ".", "..") for part in entry.split("/")):
+            raise FleetError(f"{key} entry {entry!r} must be a relative path inside the profile")
+    return tuple(configured)
