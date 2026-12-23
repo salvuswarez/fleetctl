@@ -62,7 +62,7 @@ def test_using_an_unconfigured_store_says_what_to_set(tmp_path: Path) -> None:
     # Act / Assert
     with pytest.raises(ArtifactError) as caught:
         SmbArtifactStore(SmbSettings()).latest("builds")
-    assert "No artifacts" in str(caught.value)
+    assert "artifacts.smb" in str(caught.value)
 
 
 def test_storing_a_missing_file_fails_before_touching_the_network(tmp_path: Path) -> None:
@@ -708,3 +708,35 @@ def test_a_transfer_closes_its_own_connection_when_done(smb: _FakeSmb, tmp_path:
     # Assert
     used = {cache for name, cache in smb.calls}
     assert smb.reset_caches == list(used)
+
+
+def test_a_share_that_cannot_be_read_is_not_reported_as_empty(smb: _FakeSmb) -> None:
+    """A deploy guard asks "is this build on record?". Answering "no" for a
+    share that merely refused let a mismatched build through."""
+    # Arrange
+    smb.fail_times, smb.fail_with = 1, _SmbOSError(0xC0000022, "STATUS_ACCESS_DENIED")
+
+    # Act / Assert
+    with pytest.raises(ArtifactError, match="ACCESS_DENIED"):
+        _configured().list("builds")
+
+
+def test_an_unreadable_sidecar_is_flagged_and_an_absent_one_is_not(smb: _FakeSmb, tmp_path: Path) -> None:
+    # Arrange
+    from fleetctl.core.artifacts.ref import ArtifactRef
+
+    payload = tmp_path / "x.tar.gz"
+    payload.write_bytes(b"x")
+    store = _configured()
+    for name in ("bad.tar.gz", "bare.tar.gz"):
+        store.put(payload, ArtifactRef(kind="builds", name=name))
+    sidecars = {("bad" if "bad" in path else "bare"): path for path in smb.files if path.endswith(".meta.json")}
+    smb.files[sidecars["bad"]] = b"{trunc"
+    del smb.files[sidecars["bare"]]
+
+    # Act
+    found = {info.ref.name: info for info in store.list("builds")}
+
+    # Assert
+    assert found["bad.tar.gz"].meta_error
+    assert found["bare.tar.gz"].meta_error == ""

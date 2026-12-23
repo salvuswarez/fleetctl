@@ -9,7 +9,7 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Collection, Iterable
 
 from fleetctl.core.config.loader import load_yaml_text
 from fleetctl.core.errors import ConfigError, FleetError
@@ -68,17 +68,18 @@ class DeviceStore:
         with self._lock:
             self._save(devices)
 
-    def reconcile(self, discovered: builtins.list[Device]) -> ReconcileResult:
+    def reconcile(self, discovered: builtins.list[Device], *, inconclusive: Collection[str] = ()) -> ReconcileResult:
         """Merge discovered devices into the store under the write lock.
 
         **PARAMETERS:**
             `discovered` (list[Device]): What a scan found.  <br>
+            `inconclusive` (Collection[str]): Addresses whose handshake failed without the key being refused, which says nothing about a stored status.  <br>
 
         **RETURNS:**
             `ReconcileResult`: The merged fleet plus added/updated counts.  <br>
         """
         with self._lock:
-            result = reconcile(self._load(), discovered)
+            result = reconcile(self._load(), discovered, inconclusive=inconclusive)
             self._save(result.devices)
             return result
 
@@ -210,6 +211,35 @@ class DeviceStore:
             if index is None:
                 raise FleetError(f"Unknown device: {device_id}")
             devices[index] = devices[index].model_copy(update={"display_name": display_name})
+            self._save(devices)
+            return devices[index]
+
+    def set_app_var(self, device_id: str, app_id: str, key: str, value: Any) -> Device:
+        """Set one app-owned value on one device, persisting immediately.
+
+        Read, changed and written under one lock. A caller doing that itself
+        with `list` and `save` writes back a copy of the whole fleet, and
+        loses whatever another thread stored in between.
+
+        **PARAMETERS:**
+            `device_id` (str): The device to update.  <br>
+            `app_id` (str): The app pack that owns the value.  <br>
+            `key` (str): Name within that app's vars.  <br>
+            `value` (Any): What to store, replacing any earlier value.  <br>
+
+        **RETURNS:**
+            `Device`: The updated device.  <br>
+
+        **RAISES:**
+            `FleetError`: If `device_id` is not in the inventory.  <br>
+        """
+        with self._lock:
+            devices = self._load()
+            index = next((position for position, device in enumerate(devices) if device.id == device_id), None)
+            if index is None:
+                raise FleetError(f"Unknown device: {device_id}")
+            device = devices[index]
+            devices[index] = device.model_copy(update={"vars": {**device.vars, app_id: {**device.app_vars(app_id), key: value}}})
             self._save(devices)
             return devices[index]
 

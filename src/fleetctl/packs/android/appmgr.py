@@ -54,10 +54,8 @@ class AndroidAppManager:
         finally:
             self._transport.exec_ok(f"rm -f {shlex.quote(remote)}", effect=Effect.DESTRUCTIVE)
 
-        # `pm install` reports failure on stdout and the transport cannot read
-        # an exit status, so a failed install is indistinguishable from a
-        # successful one at the command layer. Re-reading the package list is
-        # the only honest evidence that anything happened.
+        # `install_package` already required `pm` to say `Success`. This also
+        # confirms the APK was the package the caller meant.
         if identifier and not self.installed_version(identifier):
             raise TransportError(f"Install reported no error but {identifier} is not present afterwards", target=self._transport.target)
 

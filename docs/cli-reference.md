@@ -106,7 +106,7 @@ Every shipped workflow plus any user-defined ones in `config/workflows/`. Shippe
 | `kodi-check` | 2 | Read-only health sweep — device facts, free space, whether a newer stable Kodi exists. Needs no approval under any policy. |
 | `kodi-capture-gold` | 2 | Capture the `gold`-tagged device's live profile and rebuild from it. Nothing deployed. |
 | `kodi-deploy-all` | 2 | Push the current published build to every `kodi`-tagged device, without rebuilding it. |
-| `kodi-refresh` | 6 | The full roll-out: fetch latest stable Kodi, rebuild from the latest capture, maintain then deploy every device, then reapply per-device display/settings. |
+| `kodi-refresh` | 6 | The full roll-out: fetch latest stable Kodi, rebuild from the `gold` device's latest capture, maintain then deploy every device, then reapply per-device display/settings. |
 
 A user-defined workflow with the same name as a shipped one shadows it — shipping a workflow never takes an option away.
 

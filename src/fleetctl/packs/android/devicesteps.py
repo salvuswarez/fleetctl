@@ -94,7 +94,7 @@ def capture_state(manager: AndroidDeviceStateManager, context: DeviceStepContext
     splits = [package.name for package in packages.third_party if package.is_split]
     context.handle.log(f"  {len(packages.third_party)} third-party, {len(packages.system)} system, {len(packages.disabled)} disabled")
     if splits:
-        context.handle.log(f"  {len(splits)} split package(s), which only `pm install-multiple` can restore: {', '.join(splits)}")
+        context.handle.log(f"  {len(splits)} split package(s), restored through an install session: {', '.join(splits)}")
 
     staged = context.workspace / "state"
     staged.mkdir(parents=True, exist_ok=True)
@@ -144,16 +144,16 @@ def restore_state(manager: AndroidDeviceStateManager, context: DeviceStepContext
 
     **PARAMETERS:**
         `manager` (AndroidDeviceStateManager): Built by the pack from its own quirks and policy.  <br>
-        `context` (DeviceStepContext): The device, artifact store, and config. `state` names the snapshot; the newest is used when it does not.  <br>
+        `context` (DeviceStepContext): The device, artifact store, and config. `state` names the snapshot; this device's newest is used when it does not, and another device's must be named.  <br>
 
     **RETURNS:**
         `StepResult`: What was applied, skipped and refused.  <br>
 
     **RAISES:**
-        `FleetError`: If the named artifact is not a snapshot, or none exists.  <br>
+        `FleetError`: If the named artifact is not a snapshot, or this device has none.  <br>
     """
     named = context.config.get("state")
-    ref = require_kind(ArtifactRef.parse(str(named)), DEVICE_STATE) if named else context.artifacts.latest(DEVICE_STATE)
+    ref = require_kind(ArtifactRef.parse(str(named)), DEVICE_STATE) if named else _latest_own_snapshot(context)
     _warn_on_foreign_snapshot(context, ref)
 
     context.handle.log(f"Restoring {ref.wire} to {context.device.id}...")
@@ -265,6 +265,26 @@ def _install_all(
         installed.append(name)
         context.handle.log(f"  {name}: installed")
     return installed, refused
+
+
+def _latest_own_snapshot(context: DeviceStepContext) -> ArtifactRef:
+    """Pick this device's newest snapshot, never another device's.
+
+    **RETURNS:**
+        `ArtifactRef`: The newest snapshot taken from this device.  <br>
+
+    **RAISES:**
+        `FleetError`: If it has none, or a snapshot's metadata could not be read and so might be the one wanted.  <br>
+    """
+    found = context.artifacts.list(DEVICE_STATE)
+    unreadable = next((info for info in found if info.meta_error), None)
+    if unreadable is not None:
+        raise FleetError(f"Could not tell which device {unreadable.ref.wire} came from ({unreadable.meta_error}); name the snapshot to restore with `state`")
+    own = next((info for info in found if info.meta.get("device_id") == context.device.id), None)
+    if own is None:
+        raise FleetError(f"No snapshot of {context.device.id} exists; to restore one taken from another device, name it with `state`")
+    context.handle.log(f"No snapshot named; using {own.ref.wire}, this device's newest")
+    return own.ref
 
 
 def _warn_on_foreign_snapshot(context: DeviceStepContext, ref: ArtifactRef) -> None:

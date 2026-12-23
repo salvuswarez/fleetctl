@@ -16,8 +16,8 @@ Every step a pack registers declares one of three effect classes on its `StepSpe
 | Class | Examples | Policy consequence |
 |---|---|---|
 | `read` | `firetv.check`, `kodi.check_update` | No approval needed |
-| `mutating` | `kodi.capture`, `kodi.build`, `fleet.scan` | May need approval, per actor's `confirm:` list |
-| `destructive` | `kodi.deploy`, `firetv.maintain`, `kodi.install_base` | Same as `mutating` — nothing is automatically harder to satisfy, but every default policy in this project's own `fleet.yml.example` puts `destructive` in `confirm:` |
+| `mutating` | `kodi.build`, `kodi.fetch_base`, `fleet.scan` | May need approval, per actor's `confirm:` list |
+| `destructive` | `kodi.deploy`, `kodi.capture` (deletes caches from the live profile first), `firetv.maintain`, `kodi.install_base` | Same as `mutating` — nothing is automatically harder to satisfy, but every default policy in this project's own `fleet.yml.example` puts `destructive` in `confirm:` |
 
 A pack author declares this once, on the step (see [`pack-authoring.md`](pack-authoring.md)). The policy layer keys every approval decision off this declaration — **not** off a hand-maintained list of "dangerous" step names. A new pack that adds a destructive step is gated automatically the moment it's registered, with zero changes anywhere else. `fleetctl steps` shows every registered step's declared effect.
 
@@ -42,7 +42,11 @@ policy:
       reason: Prove a change on a spare device first.
 ```
 
-`tags` (every tag a device must carry) or `ids` (explicit device ids) selects what a rule covers; `deny` is step id patterns (`*` denies everything). This project's own `fleet.yml` deliberately leaves `protected:` unset — see [`configuration.md`](configuration.md#policy) for why: a gold device that's also an everyday stick shouldn't be structurally undeployable-to, and `confirm: [destructive]` already means nothing lands unasked.
+`tags` (every tag a device must carry) or `ids` (explicit device ids) selects what a rule covers; `deny` is step id patterns (`*` denies everything). Both may also be nested under `match:`. A rule with neither would protect nothing, so it stops `fleetctl` at startup.
+
+Protection follows tags. A change that takes a protecting tag off a device — clearing it, moving `gold` to another device, or forgetting the device — always needs approval through the agent toolkit, whatever the actor's `confirm:` list says. To refuse these outright, deny `inventory.*` for that actor.
+
+This project's own `fleet.yml` deliberately leaves `protected:` unset — see [`configuration.md`](configuration.md#policy) for why: a gold device that's also an everyday stick shouldn't be structurally undeployable-to, and `confirm: [destructive]` already means nothing lands unasked.
 
 <h2 style="border-left: 6px solid #005288; padding: 4px 0 10px 16px; margin: 40px 0 16px; border-bottom: 1px solid rgba(0, 82, 136, 0.25); background-image: url(data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27100%25%27%20height%3D%27100%25%27%3E%3Cdefs%3E%3Cpattern%20id%3D%27h%27%20width%3D%2720%27%20height%3D%2735%27%20patternUnits%3D%27userSpaceOnUse%27%3E%3Cpath%20d%3D%27M10%2023L0%2018V6L10%200l10%206v12L10%2023zm0%200v12%27%20fill%3D%27none%27%20stroke%3D%27%23005288%27%20stroke-opacity%3D%270.22%27%2F%3E%3C%2Fpattern%3E%3ClinearGradient%20id%3D%27lg%27%20x1%3D%270%25%27%20x2%3D%27100%25%27%3E%3Cstop%20offset%3D%270%25%27%20stop-color%3D%27white%27%20stop-opacity%3D%271%27%2F%3E%3Cstop%20offset%3D%2785%25%27%20stop-color%3D%27white%27%20stop-opacity%3D%270%27%2F%3E%3C%2FlinearGradient%3E%3Cmask%20id%3D%27f%27%3E%3Crect%20width%3D%27100%25%27%20height%3D%27100%25%27%20fill%3D%27url%28%23lg%29%27%2F%3E%3C%2Fmask%3E%3C%2Fdefs%3E%3Crect%20width%3D%27100%25%27%20height%3D%27100%25%27%20fill%3D%27url%28%23h%29%27%20mask%3D%27url%28%23f%29%27%2F%3E%3C%2Fsvg%3E); background-size: 100% 100%; background-repeat: no-repeat; border-radius: 3px;">Per-Actor Policy, Gated on Effect Class</h2>
 

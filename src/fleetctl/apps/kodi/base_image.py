@@ -230,15 +230,22 @@ def _download(url: str, destination: Path) -> None:
     """Stream a URL to disk in chunks, so a large APK never lands in memory whole.
 
     **RAISES:**
-        `FleetError`: If the download fails.  <br>
+        `FleetError`: If the download fails or ends short.  <br>
     """
+    written = 0
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT_S) as response, open(destination, "wb") as handle:  # noqa: S310
+            expected = str(response.headers.get("Content-Length") or "")
             while chunk := response.read(_CHUNK):
                 handle.write(chunk)
+                written += len(chunk)
     except OSError as exc:
         raise FleetError(f"Could not download {url}: {exc}") from exc
+    # `read` answers a connection closed early with an empty chunk, exactly as
+    # it answers the end of the file.
+    if expected.isdigit() and written != int(expected):
+        raise FleetError(f"Download of {url} ended at {written} of {expected} bytes")
 
 
 def base_meta(artifacts: Any) -> Mapping[str, Any]:

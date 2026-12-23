@@ -10,6 +10,7 @@ transport installs it on a box that needs it.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import posixpath
 import urllib.request
 from dataclasses import dataclass
@@ -80,12 +81,15 @@ class LegacyTools:
             `Path`: The local binary, matching `sha256`.  <br>
 
         **RAISES:**
-            `FleetError`: If the download does not match the pinned digest. Nothing unverified is ever left in the cache.  <br>
+            `FleetError`: If the download failed, or does not match the pinned digest. Nothing unverified is ever left in the cache.  <br>
         """
         cached = self.cache_dir / f"busybox-{self.sha256[:12]}"
         if cached.is_file() and hashlib.sha256(cached.read_bytes()).hexdigest() == self.sha256:
             return cached
-        body = download(self.url)
+        try:
+            body = download(self.url)
+        except (OSError, http.client.HTTPException) as exc:
+            raise FleetError(f"Could not download busybox from {self.url}: {exc}") from exc
         actual = hashlib.sha256(body).hexdigest()
         if actual != self.sha256:
             raise FleetError(f"Downloaded busybox from {self.url} has sha256 {actual}, expected {self.sha256}; refusing to install it")

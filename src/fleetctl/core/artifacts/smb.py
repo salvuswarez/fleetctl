@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, TypeVar
 
 from fleetctl.core.artifacts.ref import ArtifactRef
-from fleetctl.core.artifacts.store import ArtifactInfo
+from fleetctl.core.artifacts.store import UPLOADING, ArtifactInfo, parse_meta
 from fleetctl.core.config.secrets import Secret
 from fleetctl.core.errors import ArtifactError
 
@@ -61,7 +61,7 @@ _CONTENTION_BACKOFF_S = 0.15
 # transfer cut off mid-flight leaves nothing that reads as a finished artifact.
 # `list` skips it; a 350MB build takes long enough that a dropped session
 # during one is routine rather than exceptional.
-_UPLOADING = ".uploading"
+_UPLOADING = UPLOADING
 _T = TypeVar("_T")
 
 
@@ -282,29 +282,28 @@ class SmbArtifactStore:
         """List everything under `kind`, newest first.
 
         **RETURNS:**
-            `list[ArtifactInfo]`: Descriptions. A missing directory yields an empty list; an unreadable sidecar drops only its own metadata.  <br>
+            `list[ArtifactInfo]`: Descriptions. A missing directory yields an empty list; an unreadable sidecar is reported on its own entry's `meta_error`.  <br>
+
+        **RAISES:**
+            `ArtifactError`: If the share could not be read. Never reported as empty: a deploy guard reading "no such build" from a dropped session let the wrong build through.  <br>
         """
         import smbclient
 
         try:
             names = self._retry(lambda: list(smbclient.listdir(self._path(kind), connection_cache=self._cache)), self._cache)
         except Exception as exc:
-            # An absent kind is normal and stays quiet. Anything else means
-            # this returned "no artifacts" for a share that may be full — the
-            # same shape as a genuinely empty one, so say so loudly.
-            if getattr(exc, "errno", None) == errno.ENOENT:
+            if _is_missing(exc):
                 LOGGER.debug("No %s directory on the share yet", kind)
-            else:
-                LOGGER.warning("SMB listing failed for %s, reporting it as empty: %s", kind, exc)
-            return []
+                return []
+            raise ArtifactError(f"SMB listing failed for {kind}: {exc}", ref=kind) from exc
 
         found: list[ArtifactInfo] = []
         for name in names:
             if name.endswith(".meta.json") or name.endswith(_UPLOADING):
                 continue
             ref = ArtifactRef(kind=kind, name=name)
-            meta = self._meta(ref)
-            found.append(ArtifactInfo(ref=ref, size=int(meta.get("size", 0) or 0), created_at=str(meta.get("created_at", "")), meta=meta))
+            meta, error = self._meta(ref)
+            found.append(ArtifactInfo(ref=ref, size=int(meta.get("size", 0) or 0), created_at=str(meta.get("created_at", "")), meta=meta, meta_error=error))
         return sorted(found, key=lambda info: (info.created_at, info.ref.name), reverse=True)
 
     def exists(self, ref: ArtifactRef) -> bool:
@@ -330,25 +329,40 @@ class SmbArtifactStore:
         """RETURNS: ArtifactRef: The newest artifact under `kind`.
 
         **RAISES:**
-            `ArtifactError`: If `kind` holds nothing.  <br>
+            `ArtifactError`: If `kind` holds nothing, or could not be listed.  <br>
         """
         found = self.list(kind)
         if not found:
             raise ArtifactError(f"No artifacts of kind {kind!r} on the share", ref=kind)
         return found[0].ref
 
-    def _meta(self, ref: ArtifactRef) -> dict[str, Any]:
+    def _meta(self, ref: ArtifactRef) -> tuple[dict[str, Any], str]:
+        """Read one sidecar.
+
+        **RETURNS:**
+            `tuple[dict[str, Any], str]`: Its contents, and why it could not be read when it exists and could not be. An absent sidecar is not an error.  <br>
+
+        **RAISES:**
+            `ArtifactError`: If the session is gone even after reconnecting, since every sidecar after this one would fail the same slow way.  <br>
+        """
         import smbclient
 
-        try:
+        def _read() -> str:
             with smbclient.open_file(
                 self._path(ref.kind, ref.meta_name), mode="r", encoding="utf-8", share_access=_SHARE_READ, connection_cache=self._cache
             ) as handle:
-                loaded = json.loads(handle.read())
+                return str(handle.read())
+
+        try:
+            return parse_meta(self._retry(_read, self._cache)), ""
         except Exception as exc:
-            LOGGER.debug("No readable sidecar for %s: %s", ref.wire, exc)
-            return {}
-        return loaded if isinstance(loaded, dict) else {}
+            if _is_missing(exc):
+                LOGGER.debug("No sidecar for %s", ref.wire)
+                return {}, ""
+            if _is_transient(exc):
+                raise ArtifactError(f"SMB session lost while listing {ref.kind}: {exc}", ref=ref.wire) from exc
+            LOGGER.warning("Unreadable sidecar for %s: %s", ref.wire, exc)
+            return {}, str(exc) or type(exc).__name__
 
 
 def _reveal(value: Secret | str) -> str:

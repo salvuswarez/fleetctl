@@ -19,7 +19,7 @@ import yaml
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.store import LocalArtifactStore
 from fleetctl.core.effects import Effect
-from fleetctl.core.errors import TransportError
+from fleetctl.core.errors import FleetError, TransportError
 from fleetctl.core.inventory.device import Device
 from fleetctl.core.inventory.store import DeviceStore
 from fleetctl.core.operations.registry import OperationRegistry
@@ -101,6 +101,17 @@ def _transport(overrides: Mapping[str, str] | None = None) -> FakeTransport:
             responses.setdefault(line.partition(":")[2].strip(), _apk_bytes().decode("latin-1"))
     responses.update(overrides or {})
     return FakeTransport(responses=responses)
+
+
+def _session_responses(leaves: list[str], *, commit: str = "Success") -> dict[str, str]:
+    """RETURNS: dict[str, str]: An install session for staged APKs. The create, write and abandon output is what Fire OS 7 and 5.1.1 printed; commit's is not verified on hardware."""
+    writes = {f"pm install-write 1149622195 {leaf} /data/local/tmp/{leaf}": "Success: streamed 36 bytes" for leaf in leaves}
+    return {
+        "pm install-create -r": "Success: created install session [1149622195]",
+        **writes,
+        "pm install-commit 1149622195": commit,
+        "pm install-abandon 1149622195": "Success",
+    }
 
 
 def _manager(transport: FakeTransport) -> AndroidDeviceStateManager:
@@ -285,23 +296,46 @@ def test_restoring_settings_skips_what_the_policy_will_not_replay() -> None:
     assert not [command for command in transport.commands() if "adb_enabled" in command]
 
 
-def test_a_split_package_goes_back_through_install_multiple(tmp_path: Path) -> None:
+def test_a_split_package_goes_back_through_one_install_session(tmp_path: Path) -> None:
     """`pm install` takes one APK. A split package installed that way is
-    missing resources, and reports success either way."""
+    missing resources, and reports success either way. `pm install-multiple`
+    is no way out: only the host's `adb` has it."""
     # Arrange
     apks = []
     for index, leaf in enumerate(("base.apk", "split_config.en.apk")):
         path = tmp_path / f"com.example.plex-{index:02d}-{leaf}"
         path.write_bytes(_apk_bytes())
         apks.append(path)
-    transport = _transport({f"pm install-multiple -r /data/local/tmp/{apks[0].name} /data/local/tmp/{apks[1].name}": ""})
+    transport = _transport(_session_responses([apk.name for apk in apks]))
 
     # Act
     _manager(transport).install("com.example.plex", apks)
 
     # Assert
-    assert any(command.startswith("pm install-multiple -r ") for command in transport.commands())
-    assert not [command for command in transport.commands() if command.startswith("pm install -r")]
+    issued = [command for command in transport.commands() if command.startswith("pm install")]
+    assert issued == [
+        "pm install-create -r",
+        *(f"pm install-write 1149622195 {apk.name} /data/local/tmp/{apk.name}" for apk in apks),
+        "pm install-commit 1149622195",
+    ]
+
+
+def test_a_split_install_that_cannot_commit_is_abandoned_and_reported(tmp_path: Path) -> None:
+    """An open session keeps its copy of every APK on the device."""
+    # Arrange
+    apks = []
+    for leaf in ("base.apk", "split_config.en.apk"):
+        path = tmp_path / leaf
+        path.write_bytes(_apk_bytes())
+        apks.append(path)
+    transport = _transport(_session_responses([apk.name for apk in apks], commit="Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"))
+
+    # Act
+    with pytest.raises(TransportError, match="INSUFFICIENT_STORAGE"):
+        _manager(transport).install("com.example.plex", apks)
+
+    # Assert
+    assert "pm install-abandon 1149622195" in transport.commands()
 
 
 def test_an_install_that_reports_nothing_but_left_no_package_is_a_failure(tmp_path: Path) -> None:
@@ -329,7 +363,7 @@ def test_an_apk_is_staged_off_external_storage(tmp_path: Path) -> None:
     # Arrange
     apk = tmp_path / "com.example.solo-00-base.apk"
     apk.write_bytes(_apk_bytes())
-    transport = _transport({f"pm install -r /data/local/tmp/{apk.name}": ""})
+    transport = _transport({f"pm install -r /data/local/tmp/{apk.name}": "Success"})
 
     # Act
     _manager(transport).install("com.example.solo", [apk])
@@ -519,10 +553,8 @@ def test_restore_reinstalls_from_the_snapshot_and_reproduces_the_debloat(tmp_pat
 
     restore_transport = _transport(
         {
-            "pm install-multiple -r /data/local/tmp/com.example.plex-00-base.apk "
-            "/data/local/tmp/com.example.plex-01-split_config.en.apk "
-            "/data/local/tmp/com.example.plex-02-split_config.arm64_v8a.apk": "",
-            "pm install -r /data/local/tmp/com.example.solo-00-base.apk": "",
+            **_session_responses(["com.example.plex-00-base.apk", "com.example.plex-01-split_config.en.apk", "com.example.plex-02-split_config.arm64_v8a.apk"]),
+            "pm install -r /data/local/tmp/com.example.solo-00-base.apk": "Success",
         }
     )
     restore_context = _context(tmp_path / "a", restore_transport, {"state": ref.wire})
@@ -532,7 +564,7 @@ def test_restore_reinstalls_from_the_snapshot_and_reproduces_the_debloat(tmp_pat
 
     # Assert
     assert result.facts["installed"] == 2
-    assert any(command.startswith("pm install-multiple") for command in restore_transport.commands())
+    assert any(command.startswith("pm install-commit") for command in restore_transport.commands())
     assert any("pm disable-user --user 0 com.vendor.telemetry" in command for command in restore_transport.commands())
 
 
@@ -561,7 +593,8 @@ def test_restoring_a_snapshot_from_another_device_says_so(tmp_path: Path) -> Non
     devicesteps.capture_state(_manager(capture_transport), capture_context)
 
     registry = OperationRegistry()
-    other = _context(tmp_path / "a", _transport(), {"packages": False}, registry=registry)
+    snapshot = capture_context.artifacts.latest("device-state")
+    other = _context(tmp_path / "a", _transport(), {"packages": False, "state": snapshot.wire}, registry=registry)
     other.device.id = "shield-2"
 
     # Act
@@ -569,3 +602,44 @@ def test_restoring_a_snapshot_from_another_device_says_so(tmp_path: Path) -> Non
 
     # Assert
     assert any("was taken from shield-1" in entry["message"] for entry in _logs(registry))
+
+
+def test_restore_never_defaults_to_another_devices_snapshot(tmp_path: Path) -> None:
+    """Restoring installs, removes and rewrites settings. The newest snapshot
+    in the store may be of any box in the house."""
+    # Arrange
+    capture_transport = _transport()
+    devicesteps.capture_state(_manager(capture_transport), _context(tmp_path / "a", capture_transport, {"include_apks": False}))
+    transport = _transport()
+    other = _context(tmp_path / "a", transport)
+    other.device.id = "shield-2"
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="No snapshot of shield-2"):
+        devicesteps.restore_state(_manager(transport), other)
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("dropped", ["settings list secure", "pm list packages", "pm list packages -d"])
+def test_a_connection_lost_while_reading_publishes_no_snapshot(tmp_path: Path, dropped: str) -> None:
+    """A dropped read used to answer "", which stored a snapshot of a device
+    with nothing installed as the newest one."""
+    # Arrange
+    transport = FakeTransport(responses=_transport().responses, failures={dropped: "connection reset"})
+    context = _context(tmp_path, transport, {"include_apks": False})
+
+    # Act
+    with pytest.raises(TransportError):
+        devicesteps.capture_state(_manager(transport), context)
+
+    # Assert
+    assert context.artifacts.list("device-state") == []
+
+
+def test_a_device_reporting_no_packages_at_all_is_not_recorded() -> None:
+    # Arrange
+    transport = _transport({"pm list packages": "", "pm list packages -3": "", "pm list packages -d": ""})
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="no installed packages"):
+        _manager(transport).read_packages()

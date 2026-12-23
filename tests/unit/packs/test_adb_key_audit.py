@@ -8,7 +8,11 @@ instance once power sensors started polling.
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 from fleetctl.core.observability.audit import ChainedAuditWriter, InMemoryAuditSink
 from fleetctl.packs.android.keys import AdbKeyStore
@@ -98,3 +102,29 @@ def test_a_second_store_on_the_same_key_dir_does_not_re_record(tmp_path: Path) -
 
     # Assert
     assert len(sink.read_all()) == 1
+
+
+def test_simultaneous_first_connections_share_one_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scan opens several devices at once. Each thread used to generate its
+    own key, so a device approved one the next thread had already replaced."""
+    # Arrange
+    from adb_shell.auth import keygen as keygen_module
+
+    generated: list[str] = []
+    real_keygen = keygen_module.keygen
+
+    def _slow_keygen(path: str) -> None:
+        generated.append(path)
+        time.sleep(0.05)  # long enough for every other thread to arrive
+        real_keygen(path)
+
+    monkeypatch.setattr(keygen_module, "keygen", _slow_keygen)
+    store, _ = _store(tmp_path)
+
+    # Act
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        signers = list(pool.map(lambda _: store.signer(), range(6)))
+
+    # Assert
+    assert len(generated) == 1
+    assert all(signer is signers[0] for signer in signers)

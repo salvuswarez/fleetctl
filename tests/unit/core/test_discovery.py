@@ -9,7 +9,7 @@ import pytest
 from fleetctl.core.discovery.claim import Claim, claim_host, claim_hosts, device_id_for
 from fleetctl.core.discovery.sweep import Host, Sweeper, arp_table, expand_subnet, replied
 from fleetctl.core.effects import Capability
-from fleetctl.core.errors import ConfigError, DeviceUnauthorizedError, TransportError
+from fleetctl.core.errors import ConfigError, DeviceClosedHandshakeError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
 from fleetctl.core.inventory.device import DeviceStatus
 from fleetctl.core.registry import RegisteredStep
 from fleetctl.core.transport.base import CommandRunner, Transport
@@ -478,3 +478,26 @@ def test_a_host_nobody_recognized_is_not_recorded() -> None:
 
     # Assert
     assert claim.recordable is False
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [
+        (DeviceUnauthorizedError("192.168.1.50", "rejected"), True),
+        (DeviceHandshakeTimeoutError("192.168.1.50", 10.0), False),
+        (DeviceHandshakeTimeoutError("192.168.1.50", 10.0, prompted=False), False),
+        (DeviceHandshakeTimeoutError("192.168.1.50", 10.0, prompted=True), True),
+        (DeviceClosedHandshakeError("192.168.1.50"), False),
+    ],
+)
+def test_a_claim_says_whether_the_key_was_really_refused(error: DeviceUnauthorizedError, refused: bool) -> None:
+    # Arrange
+    def _connect(address: str, platform: str) -> Transport:
+        raise error
+
+    # Act
+    claim = claim_host(Host(address="192.168.1.50"), [_Pack("firetv", "Amazon")], _connect)
+
+    # Assert
+    assert claim.unauthorized
+    assert claim.key_refused is refused

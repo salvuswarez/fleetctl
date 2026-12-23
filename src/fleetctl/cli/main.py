@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import click
 import yaml
@@ -14,6 +14,7 @@ from fleetctl._version import get_version
 from fleetctl.agent.toolkit import Toolkit
 from fleetctl.cli.bootstrap import Container, build_container
 from fleetctl.core.artifacts.ref import ArtifactRef
+from fleetctl.core.artifacts.store import ArtifactInfo
 from fleetctl.core.config.layering import for_device
 from fleetctl.core.discovery.scan import APPROVAL_WINDOW_S, Scanner, ScanOutcome
 from fleetctl.core.discovery.sweep import Sweeper
@@ -31,6 +32,9 @@ from fleetctl.core.workflow.runner import check_capabilities, run_step
 from fleetctl.core.workflow.step import DeviceStepContext, DiscoveryStepContext, FleetStepContext, StepResult, TransformStepContext
 
 LOGGER = logging.getLogger(__name__)
+
+# The device whose captures the fleet is built from.
+REFERENCE_TAG = "gold"
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s [%(op_id)s] %(name)s: %(message)s"
 
@@ -173,10 +177,13 @@ def run(ctx: click.Context, step_id: str, device_id: str | None, overrides: tupl
     if decision.verdict is Verdict.CONFIRM and not approve:
         raise click.ClickException(f"{decision.reason}. Re-run with --approve once you have reviewed what it will change.")
 
-    if step.spec.scope == "device":
-        status = _run_device_step(container, step, device_id, flags, op_id)
-    else:
-        status = _run_fleet_step(container, step, flags, op_id)
+    try:
+        if step.spec.scope == "device":
+            status = _run_device_step(container, step, device_id, flags, op_id)
+        else:
+            status = _run_fleet_step(container, step, flags, op_id)
+    except FleetError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     operation = container.operations.get(op_id)
     for entry in operation.logs if operation else []:
@@ -207,8 +214,11 @@ def _run_device_step(container: Container, step: RegisteredStep, device_id: str 
         transport = container.transport_for(device)
         pack = container.registry.device_pack(device.type)
         check_capabilities(step.spec, transport, provided_by_pack=getattr(pack, "capabilities", frozenset()))
-        state = container.state_for(device, transport)
-        app_manager = container.apps_for(device, transport)
+        # A pack need not have either manager: `linux_host` offers a check and
+        # nothing that needs one. The capability check above already refused a
+        # step that declares it does.
+        state = _or_unavailable(lambda: container.state_for(device, transport))
+        app_manager = _or_unavailable(lambda: container.apps_for(device, transport))
 
         def body(handle: Any, workspace: Path) -> StepResult:
             """RETURNS: StepResult: What the step reported, run inside `run_step`'s envelope."""
@@ -243,6 +253,28 @@ def _run_device_step(container: Container, step: RegisteredStep, device_id: str 
     finally:
         if transport is not None:
             transport.close()
+
+
+class _Unavailable:
+    """Stands in for a manager the device's pack does not have, raising the reason if a step uses it anyway.
+
+    **PARAMETERS:**
+        `reason` (str): Why there is no manager.  <br>
+    """
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def __getattr__(self, name: str) -> Any:
+        raise FleetError(self._reason)
+
+
+def _or_unavailable(resolve: Callable[[], Any]) -> Any:
+    """RETURNS: Any: The manager, or an `_Unavailable` carrying the reason there is none."""
+    try:
+        return resolve()
+    except FleetError as exc:
+        return _Unavailable(str(exc))
 
 
 def _run_fleet_step(container: Container, step: RegisteredStep, flags: dict[str, Any], op_id: str) -> OperationStatus:
@@ -311,7 +343,8 @@ def _transforms_for(container: Container, provider: str, flags: dict[str, Any]) 
         `tuple`: The chain, or empty if the provider has no transforms.  <br>
 
     **RAISES:**
-        `click.ClickException`: If `target_device` names no known device — building with a guessed recipe is the failure this flag exists to prevent.  <br>
+        `click.ClickException`: If `target_device` names no known device — building with a guessed recipe is the failure this flag exists to prevent — or no source was named and the reference device has no capture.  <br>
+        `FleetError`: If the artifact store could not say where a capture came from.  <br>
     """
     try:
         app = container.registry.app_pack(provider)
@@ -321,11 +354,51 @@ def _transforms_for(container: Container, provider: str, flags: dict[str, Any]) 
     if chain_for is None:
         return tuple(getattr(app, "transforms", ()))
 
+    kind = str(getattr(app, "source_kind", ""))
+    if kind and not flags.get("source"):
+        flags["source"] = _reference_source(container, kind)
+
     profile = str(flags.get("profile") or "") or _profile_for_target(container, provider, flags.get("target_device"))
     profile = profile or _profile_for_source(container, provider, flags.get("source"))
     chain = tuple(chain_for(profile or None))
     flags["profile"] = profile or getattr(app, "profile", "")
     return chain
+
+
+def _reference_source(container: Container, kind: str) -> str:
+    """Pick what to build from when nobody said: the reference device's newest capture.
+
+    "The newest capture" is not it. A Steam Deck backed up before a
+    `kodi-refresh` became the source of a build labelled `gold`, which every
+    other device then took.
+
+    **RETURNS:**
+        `str`: The capture's wire reference.  <br>
+
+    **RAISES:**
+        `click.ClickException`: If no device carries the reference tag, or it has no capture.  <br>
+        `FleetError`: If a capture's origin could not be read, since it might be the one wanted.  <br>
+    """
+    reference = {device.id for device in container.inventory.select(tags=[REFERENCE_TAG])}
+    if not reference:
+        raise click.ClickException(f"No source was named and no device is tagged {REFERENCE_TAG!r}; tag one, or pass `source`")
+    found = container.artifacts.list(kind)
+    _require_readable(found)
+    for info in found:
+        if info.meta.get("device_id") in reference:
+            return info.ref.wire
+    raise click.ClickException(f"No source was named and {', '.join(sorted(reference))} has no capture; capture it, or pass `source`")
+
+
+def _require_readable(found: list[ArtifactInfo]) -> None:
+    """Refuse to choose among artifacts while one cannot say what it is.
+
+    **RAISES:**
+        `FleetError`: If any artifact's metadata exists and could not be read.  <br>
+    """
+    unreadable = next((info for info in found if info.meta_error), None)
+    if unreadable is not None:
+        raise FleetError(f"Could not read what {unreadable.ref.wire} was made from: {unreadable.meta_error}")
 
 
 def _profile_for_target(container: Container, provider: str, target: Any) -> str:
@@ -346,7 +419,9 @@ def _profile_for_source(container: Container, provider: str, source: Any) -> str
         ref = ArtifactRef.parse(str(source))
     except (FleetError, ValueError):
         return ""
-    device_id = next((str(info.meta.get("device_id", "")) for info in container.artifacts.list(ref.kind) if info.ref.name == ref.name), "")
+    named = [info for info in container.artifacts.list(ref.kind) if info.ref.name == ref.name]
+    _require_readable(named)
+    device_id = str(named[0].meta.get("device_id", "")) if named else ""
     device = container.inventory.get(device_id) if device_id else None
     return _app_profile(container, provider, device) if device is not None else ""
 
@@ -425,7 +500,10 @@ def artifacts() -> None:
 def artifacts_list(ctx: click.Context, kind: str) -> None:
     """List artifacts of a kind, newest first (e.g. captures, builds)."""
     container = _container(ctx)
-    found = container.artifacts.list(kind)
+    try:
+        found = container.artifacts.list(kind)
+    except FleetError as exc:
+        raise click.ClickException(str(exc)) from exc
     if not found:
         click.echo(f"No artifacts of kind {kind!r}.")
         return
@@ -576,14 +654,26 @@ def _record_denial(container: Container, step_id: str, target: str, reason: str)
 
 
 def _task_runner(container: Container) -> Any:
-    """Build the callback the engine uses to execute one planned task."""
+    """Build the callback the engine uses to execute one planned task.
+
+    A task that cannot even start is recorded and reported as failed, never
+    raised: raising skipped every device after it, whatever `on_error` said,
+    and left no record of why.
+    """
 
     def _run(task: Any, op_id: str) -> OperationStatus:
         step = container.registry.step(task.use)
         flags = dict(task.params)
-        if task.device is None:
-            return _run_fleet_step(container, step, flags, op_id)
-        return _run_device_step(container, step, task.device.id, flags, op_id)
+        target = task.device.id if task.device is not None else ""
+        try:
+            if task.device is None:
+                return _run_fleet_step(container, step, flags, op_id)
+            return _run_device_step(container, step, target, flags, op_id)
+        except Exception as exc:  # noqa: BLE001 - one device's failure must not take the rest of the run with it
+            message = exc.format_message() if isinstance(exc, click.ClickException) else str(exc)
+            LOGGER.warning("Task %s on %s failed before its step ran: %s", task.use, target or "fleet", message)
+            container.operations.fail_setup(op_id, task.use, target, flags, message)
+            return OperationStatus.FAILED
 
     return _run
 

@@ -8,8 +8,9 @@ wrapping, truncation detection, `df` parsing — is exercised for real.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import paramiko
 import pytest
 
 from fleetctl.core.effects import Capability, Effect
@@ -386,3 +387,35 @@ def test_an_unreadable_known_hosts_file_is_reported_as_a_transport_error(tmp_pat
         transport.connect()
 
     assert caught.value.target == "192.168.1.70"
+
+
+class _DroppedSession(_StubClient):
+    """A client whose session died: paramiko raises its own types, which derive from neither `OSError` nor `EOFError`."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
+    def exec_command(self, *args: Any, **kwargs: Any) -> Any:
+        raise self._error
+
+    def open_sftp(self) -> Any:
+        raise self._error
+
+
+@pytest.mark.parametrize("error", [paramiko.SSHException("SSH session not active"), paramiko.SFTPError("garbage packet"), EOFError()])
+@pytest.mark.parametrize("operation", ["exec", "put", "get"])
+def test_a_session_lost_mid_use_is_a_transport_error(tmp_path: Path, error: Exception, operation: str) -> None:
+    # Arrange
+    local = tmp_path / "file"
+    local.write_bytes(b"x")
+    transport = _connected(SshTransport("192.168.1.70", SshSettings(user="ops")), _DroppedSession(error))
+    actions: dict[str, Callable[[], object]] = {
+        "exec": lambda: transport.exec("uname -n"),
+        "put": lambda: transport.put(local, "/tmp/file"),
+        "get": lambda: transport.get("/tmp/file", local),
+    }
+
+    # Act / Assert
+    with pytest.raises(TransportError):
+        actions[operation]()

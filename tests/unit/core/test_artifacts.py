@@ -175,3 +175,40 @@ def test_delete_removes_artifact_and_sidecar(store: LocalArtifactStore, payload:
     # Assert
     assert store.exists(ref) is False
     assert store.list("builds") == []
+
+
+def test_a_copy_cut_short_publishes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partial payload under the real name lists as the newest build."""
+    # Arrange
+    store = LocalArtifactStore(tmp_path / "store")
+    source = tmp_path / "build.tar.gz"
+    source.write_bytes(b"x" * 64)
+
+    def _disk_full(src: Path, dst: Path) -> None:
+        Path(dst).write_bytes(b"x" * 8)
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("fleetctl.core.artifacts.store.shutil.copy2", _disk_full)
+
+    # Act
+    with pytest.raises(ArtifactError):
+        store.put(source, ArtifactRef(kind="builds", name="build.tar.gz"))
+
+    # Assert
+    assert store.list("builds") == []
+    assert not store.exists(ArtifactRef(kind="builds", name="build.tar.gz"))
+
+
+def test_a_corrupt_sidecar_is_told_apart_from_a_missing_one(tmp_path: Path) -> None:
+    # Arrange
+    store = LocalArtifactStore(tmp_path / "store")
+    source = tmp_path / "build.tar.gz"
+    source.write_bytes(b"x")
+    store.put(source, ArtifactRef(kind="builds", name="build.tar.gz"))
+    next((tmp_path / "store").rglob("*.meta.json")).write_text("{trunc", encoding="utf-8")
+
+    # Act
+    info = store.list("builds")[0]
+
+    # Assert
+    assert info.meta_error

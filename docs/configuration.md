@@ -122,6 +122,8 @@ Absent entirely → permissive: every actor may run every step, nothing needs ap
 | `deny` | Step id patterns denied on a matching device. `*` denies everything. |
 | `reason` | Shown when this rule blocks something. |
 
+`tags` and `ids` may be written directly on the entry or nested under `match:`. An entry with neither is a configuration error.
+
 A `mutating`/`destructive` step's effect is what `confirm:` and `deny:` key off — see `fleetctl steps` for every step's declared effect, and [`safety.md`](safety.md) for how a `confirm` verdict is satisfied on the CLI (`--approve`) versus through the agent toolkit (raises `ApprovalRequired`, which a caller must catch and re-call).
 
 <div style="margin-top: 52px; margin-left: 10px; color: #7986cb; font-size: 10.5px; font-weight: 700; letter-spacing: 2px; line-height: 1;">&#9642; REFERENCE &middot; fleet.yml Field</div>
@@ -179,7 +181,7 @@ devices:
 <div style="margin-top: 52px; margin-left: 10px; color: #7986cb; font-size: 10.5px; font-weight: 700; letter-spacing: 2px; line-height: 1;">&#9642; REFERENCE &middot; devices.yml Field</div>
 <h3 style="margin-top: 4px; margin-left: 10px;">`tags`</h3>
 
-Plain strings, matched by workflow targets (`targets: {tags: [kodi]}`) and policy `protected` rules. Every shipped Kodi workflow targets the `kodi` tag; `kodi-capture-gold` targets `gold`. A device with neither tag is invisible to those workflows — this is the most common reason a workflow's plan comes back with zero tasks.
+Plain strings, matched by workflow targets (`targets: {tags: [kodi]}`) and policy `protected` rules. Every shipped Kodi workflow targets the `kodi` tag; `kodi-capture-gold` targets `gold`. The tag also decides what a build is made from: `kodi.build` without a `source` uses the newest capture of the `gold` device, and refuses if there is none. A device with neither tag is invisible to those workflows — this is the most common reason a workflow's plan comes back with zero tasks.
 
 <div style="margin-top: 52px; margin-left: 10px; color: #7986cb; font-size: 10.5px; font-weight: 700; letter-spacing: 2px; line-height: 1;">&#9642; REFERENCE &middot; devices.yml Field</div>
 <h3 style="margin-top: 4px; margin-left: 10px;">`status`</h3>

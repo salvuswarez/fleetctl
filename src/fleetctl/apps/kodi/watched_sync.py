@@ -314,6 +314,9 @@ def _mirror_library(context: DeviceStepContext, library: HomeLibrary, roots: dic
 
     **RETURNS:**
         `int`: How many files were written.  <br>
+
+    **RAISES:**
+        `CommandFailedError`: If a folder could not be made or its archive did not unpack whole. Watched rows must not be written for files that are not there.  <br>
     """
     written = 0
     for content, root in roots.items():
@@ -325,11 +328,12 @@ def _mirror_library(context: DeviceStepContext, library: HomeLibrary, roots: dic
         archive = context.workspace / f"library-{content}.tar"
         archive.write_bytes(tar_bytes(files))
         remote = posixpath.join(root, ".fleetctl-library.tar")
-        context.transport.exec_ok(f"mkdir -p {shlex.quote(root)}", effect=Effect.MUTATING)
-        context.transport.put(archive, remote, effect=Effect.MUTATING)
-        context.transport.exec_ok(
-            f"tar --skip-old-files -xf {shlex.quote(remote)} -C {shlex.quote(root)} && rm -f {shlex.quote(remote)}", effect=Effect.MUTATING
-        )
+        context.transport.exec(f"mkdir -p {shlex.quote(root)}", effect=Effect.MUTATING)
+        try:
+            context.transport.put(archive, remote, effect=Effect.MUTATING)
+            context.transport.exec(f"tar --skip-old-files -xf {shlex.quote(remote)} -C {shlex.quote(root)}", effect=Effect.MUTATING)
+        finally:
+            context.transport.exec_ok(f"rm -f {shlex.quote(remote)}", effect=Effect.MUTATING)
         written += len(files)
     return written
 

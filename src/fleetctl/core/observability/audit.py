@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Protocol
+from typing import IO, Any, ContextManager, Iterable, Iterator, Mapping, Protocol
 
 from fleetctl.core.effects import Effect
 from fleetctl.core.observability.correlation import current
@@ -19,6 +21,10 @@ from fleetctl.core.observability.redact import Redactor
 LOGGER = logging.getLogger(__name__)
 
 GENESIS_HASH = "0" * 64
+
+# Several records' worth, so the last one is nearly always whole within it.
+_TAIL_BYTES = 65536
+_LOCK_NAME = ".lock"
 
 
 class AuditKind(str, Enum):
@@ -135,6 +141,12 @@ class AuditSink(Protocol):
     def read_all(self) -> list[AuditEvent]:
         """RETURNS: list[AuditEvent]: Every record this sink holds, in write order."""
 
+    def last(self) -> AuditEvent | None:
+        """RETURNS: AuditEvent | None: The most recent record, whoever wrote it."""
+
+    def exclusive(self) -> ContextManager[None]:
+        """RETURNS: ContextManager[None]: Held while reading the last record and appending the next, so no other writer lands between."""
+
 
 class InMemoryAuditSink:
     """Audit sink that keeps records in a list. For tests and dry runs.
@@ -156,6 +168,15 @@ class InMemoryAuditSink:
         """RETURNS: list[AuditEvent]: A copy of the recorded events."""
         with self._lock:
             return list(self._events)
+
+    def last(self) -> AuditEvent | None:
+        """RETURNS: AuditEvent | None: The most recent record."""
+        with self._lock:
+            return self._events[-1] if self._events else None
+
+    def exclusive(self) -> ContextManager[None]:
+        """RETURNS: ContextManager[None]: Nothing to hold: only this process can reach the list."""
+        return nullcontext()
 
 
 class JsonlAuditSink:
@@ -199,6 +220,73 @@ class JsonlAuditSink:
                         events.append(parsed)
         return events
 
+    def last(self) -> AuditEvent | None:
+        """Read the newest record from the end of the newest file.
+
+        Called for every write, so it reads a tail rather than the trail.
+
+        **RETURNS:**
+            `AuditEvent | None`: The last parseable record, or ``None`` when there is none.  <br>
+        """
+        if not self._directory.is_dir():
+            return None
+        for path in sorted(self._directory.glob("*.jsonl"), reverse=True):
+            size = path.stat().st_size
+            for window in (_TAIL_BYTES, size):
+                with open(path, "rb") as handle:
+                    handle.seek(max(size - window, 0))
+                    lines = handle.read().decode("utf-8", errors="replace").splitlines()
+                found = next((event for line in reversed(lines) if (event := _parse_line(line)) is not None), None)
+                if found is not None:
+                    return found
+                if window >= size:
+                    break
+        return None
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the directory's lock file against every other process and thread.
+
+        The CLI, an MCP server and Home Assistant can share one directory. A
+        lock that cannot be taken is logged and written past: a broken link in
+        the chain is a smaller loss than a missing record.
+        """
+        self._directory.mkdir(parents=True, exist_ok=True)
+        with open(self._directory / _LOCK_NAME, "a+b") as handle:
+            locked = True
+            try:
+                _lock_file(handle)
+            except OSError as exc:
+                locked = False
+                LOGGER.warning("Could not lock the audit trail, writing anyway: %s", exc)
+            try:
+                yield
+            finally:
+                if locked:
+                    _unlock_file(handle)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        # Retries for about ten seconds, then raises OSError.
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
 
 def _parse_line(line: str) -> AuditEvent | None:
     stripped = line.strip()
@@ -217,6 +305,10 @@ def _parse_line(line: str) -> AuditEvent | None:
 class ChainedAuditWriter:
     """Serializes writes and links each record to the one before it.
 
+    The one before it is read from the sink for every write, not remembered:
+    another process may have appended since, and linking to a stale record
+    makes ordinary use read as tampering.
+
     **PARAMETERS:**
         `sink` (AuditSink): Where chained records are handed off to.  <br>
         `redactor` (Redactor): Applied before hashing, so what is verified is what was written.  <br>
@@ -228,19 +320,20 @@ class ChainedAuditWriter:
         self._lock = threading.Lock()
         self._seq = 0
         self._prev_hash = GENESIS_HASH
-        self._resumed = not resume
+        self._new_segment = not resume
 
-    def _resume_locked(self) -> None:
-        """Continue an existing chain rather than starting a new one."""
-        self._resumed = True
-        try:
-            existing = self._sink.read_all()
-        except Exception as exc:  # noqa: BLE001 - a new segment beats no trail
-            LOGGER.warning("Could not read the existing audit trail, starting a new segment: %s", exc)
+    def _follow_locked(self) -> None:
+        """Point the chain at the sink's last record, unless this writer was told to start a new segment."""
+        if self._new_segment:
+            self._new_segment = False
             return
-        if existing:
-            self._seq = existing[-1].seq + 1
-            self._prev_hash = existing[-1].hash
+        try:
+            last = self._sink.last()
+        except Exception as exc:  # noqa: BLE001 - a doubtful link beats no record
+            LOGGER.warning("Could not read the end of the audit trail, continuing from what this process last wrote: %s", exc)
+            return
+        self._seq = last.seq + 1 if last else 0
+        self._prev_hash = last.hash if last else GENESIS_HASH
 
     def records(self) -> list[AuditEvent]:
         """RETURNS: list[AuditEvent]: Everything the underlying sink holds, in write order."""
@@ -255,9 +348,8 @@ class ChainedAuditWriter:
         **RETURNS:**
             `AuditEvent`: The record as written, with `seq`, `prev_hash` and `hash` set.  <br>
         """
-        with self._lock:
-            if not self._resumed:
-                self._resume_locked()
+        with self._lock, self._sink.exclusive():
+            self._follow_locked()
             chained = replace(
                 event,
                 action=self._redactor.text(event.action),

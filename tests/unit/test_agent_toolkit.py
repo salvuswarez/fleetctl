@@ -7,8 +7,9 @@ transient failure.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, cast
 
 import pytest
 
@@ -16,11 +17,12 @@ from fleetctl.agent.toolkit import ApprovalRequired, PolicyDenied, Toolkit
 from fleetctl.cli.bootstrap import build_container
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import ConfigError, FleetError
+from fleetctl.core.errors import ConfigError, FleetError, TransportError
 from fleetctl.core.inventory.device import Device, DeviceStatus
 from fleetctl.core.observability.audit import AuditKind, Outcome
 from fleetctl.core.registry import RegisteredStep, Registry
 from fleetctl.core.transport.base import CommandRunner, Transport
+from fleetctl.core.transport.exclusion import DeviceBusyError
 from fleetctl.core.transport.fake import FakeTransport
 from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec
 
@@ -800,3 +802,112 @@ def test_the_device_listing_carries_the_whole_record(tmp_path: Path) -> None:
     assert listed["serial"] == "SERIAL123"
     assert listed["os_version"] == "9"
     assert listed["vars"]["kodi"]["display"]["resolution_index"] == 18
+
+
+GOLD_PROTECTED = (
+    "policy:\n  protected:\n    - tags: [gold]\n      deny: ['stub.touch']\n      reason: reference box\n" "  actors:\n    'mcp:*': {allow: ['*']}\n"
+)
+GOLD_PAIR = (
+    "devices:\n  - {id: stub-1, type: stub, address: 192.168.1.50, tags: [gold]}\n" "  - {id: stub-2, type: stub, address: 192.168.1.51, tags: [managed]}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "lift",
+    [
+        lambda kit, **kw: kit.clear_tag("stub-1", "gold", **kw),
+        lambda kit, **kw: kit.set_gold_device("stub-2", **kw),
+        lambda kit, **kw: kit.forget_device("stub-1", **kw),
+    ],
+    ids=["clear", "move", "forget"],
+)
+def test_lifting_a_protection_needs_approval(tmp_path: Path, lift: Callable[..., Any]) -> None:
+    """Refused a deploy, an agent could move the tag that refused it and try again."""
+    # Arrange
+    toolkit = _toolkit(tmp_path, GOLD_PROTECTED, GOLD_PAIR)
+
+    # Act
+    with pytest.raises(ApprovalRequired, match="protection"):
+        lift(toolkit)
+    held = toolkit.container.inventory.get("stub-1")
+    lift(toolkit, approve=True)
+    released = toolkit.container.inventory.get("stub-1")
+
+    # Assert
+    assert held is not None and held.has_tag("gold")
+    assert released is None or not released.has_tag("gold")
+
+
+def test_a_tag_change_the_policy_denies_is_refused_and_audited(tmp_path: Path) -> None:
+    # Arrange
+    toolkit = _toolkit(tmp_path, "policy:\n  actors:\n    'mcp:*': {allow: ['*'], deny: ['inventory.*']}\n")
+
+    # Act
+    with pytest.raises(PolicyDenied):
+        toolkit.set_tag("stub-1", "kodi", approve=True)
+
+    # Assert
+    assert [(event.action, event.outcome) for event in toolkit.container.audit.records()] == [("policy.deny inventory.set_tag", Outcome.DENIED)]
+
+
+def test_one_device_that_cannot_start_does_not_cost_the_rest_their_turn(tmp_path: Path) -> None:
+    """`on_error: continue` never applied to a failure before the step ran."""
+    # Arrange
+    devices = (
+        "devices:\n  - {id: broken, type: stub, address: 192.168.1.50, tags: [managed]}\n"
+        "  - {id: stub-2, type: stub, address: 192.168.1.51, tags: [managed]}\n"
+    )
+    toolkit = _toolkit(tmp_path, PERMISSIVE, devices)
+    pack: Any = toolkit.container.registry.device_pack("stub")
+    working = pack.transport
+
+    def _connect(device: Device, settings: Any) -> Transport:
+        if device.id == "broken":
+            raise TransportError("not reachable", target=device.address)
+        return cast(Transport, working)
+
+    pack.transport_for = _connect
+
+    # Act
+    toolkit.run_workflow("tidy", confirm=toolkit.plan_workflow("tidy")["digest"], approve=True)
+
+    # Assert
+    statuses = {operation["target"]: operation["status"] for operation in toolkit.list_operations()}
+    assert statuses == {"broken": "failed", "stub-2": "completed"}
+
+
+def test_a_step_waiting_for_its_device_can_be_seen_and_cancelled(tmp_path: Path) -> None:
+    """The panel was handed an id with nothing behind it until the device came free."""
+    # Arrange
+    toolkit = _toolkit(tmp_path, PERMISSIVE)
+    lock = toolkit.container.device_locks.for_target("192.168.1.50")
+    lock.acquire()
+
+    # Act
+    started = toolkit.start_step("stub.look", device_id="stub-1")
+    waiting = toolkit.get_operation(started["op_id"])
+    with pytest.raises(FleetError):
+        toolkit.start_step("stub.look", device_id="stub-1")
+    toolkit.cancel_operation(started["op_id"])
+    lock.release()
+    deadline = time.monotonic() + 10
+    while (finished := toolkit.get_operation(started["op_id"]) or {}).get("status") == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    # Assert
+    assert waiting is not None and waiting["status"] == "running"
+    assert finished["status"] == "cancelled"
+    assert toolkit.container.registry.device_pack("stub").transport.calls == []  # type: ignore[attr-defined]
+
+
+def test_a_scan_does_not_open_a_device_an_operation_holds(tmp_path: Path) -> None:
+    """A second session reset a capture halfway through a 350MB transfer."""
+    # Arrange
+    toolkit = _toolkit(tmp_path, PERMISSIVE)
+    lock = toolkit.container.device_locks.for_target("192.168.1.50")
+    connect = toolkit.container.connector()
+
+    # Act / Assert
+    with lock, pytest.raises(DeviceBusyError):
+        connect("192.168.1.50", "stub")
+    connect("192.168.1.50", "stub").close()

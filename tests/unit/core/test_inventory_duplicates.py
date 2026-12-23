@@ -170,3 +170,47 @@ def test_collapsing_survives_the_store(tmp_path: Path) -> None:
 
     # Assert
     assert [device.id for device in DeviceStore(path).list()] == ["den-shield"]
+
+
+def test_two_boxes_reporting_the_same_name_get_a_record_each() -> None:
+    """Left on its default name, a second box took the first one's id and was
+    folded into it on every scan, so it could never be targeted."""
+    # Arrange
+    known = [_device(id="fire-tv", serial="SERIAL000001", mac="", address="192.168.1.50")]
+    second = _device(id="fire-tv", serial="SERIAL000002", mac="", address="192.168.1.51")
+
+    # Act
+    first_scan = reconcile(known, [second]).devices
+    second_scan = reconcile(first_scan, [second]).devices
+
+    # Assert
+    assert [(device.id, device.serial) for device in first_scan] == [("fire-tv", "SERIAL000001"), ("fire-tv-000002", "SERIAL000002")]
+    assert [device.id for device in second_scan] == ["fire-tv", "fire-tv-000002"]
+
+
+def test_a_handshake_that_timed_out_does_not_downgrade_a_working_device() -> None:
+    """Only a refused key says anything about a device that accepted it before."""
+    # Arrange
+    known = [_device(status="ok")]
+    seen = _device(status="unauthorized")
+
+    # Act
+    timed_out = reconcile(known, [seen], inconclusive={"192.168.1.50"}).devices[0]
+    refused = reconcile(known, [seen]).devices[0]
+
+    # Assert
+    assert timed_out.status is DeviceStatus.OK
+    assert refused.status is DeviceStatus.UNAUTHORIZED
+
+
+def test_setting_one_app_value_leaves_the_rest_of_the_fleet_alone(tmp_path: Path) -> None:
+    # Arrange
+    store = DeviceStore(tmp_path / "devices.yml")
+    store.save([_device(vars={"kodi": {"profile": "deck"}}), _device(id="stick-1", mac="aa:bb:cc:dd:ee:00", address="192.168.1.51")])
+
+    # Act
+    updated = store.set_app_var("den-shield", "kodi", "display", {"resolution_index": 18})
+
+    # Assert
+    assert updated.app_vars("kodi") == {"profile": "deck", "display": {"resolution_index": 18}}
+    assert [device.id for device in store.list()] == ["den-shield", "stick-1"]

@@ -361,13 +361,13 @@ def test_the_container_resolves_secret_references(workspace: Path, monkeypatch: 
 
 def test_a_build_step_runs_without_any_device(workspace: Path) -> None:
     """A fleet-scoped step must not need a transport. It fails here only
-    because there is nothing captured yet, not because of a device."""
+    because there is no gold capture yet, not because of a device."""
     # Act
     result = _invoke(workspace, "run", "kodi.build")
 
     # Assert
     assert result.exit_code != 0
-    assert "captures" in result.output.lower()
+    assert "gold" in result.output.lower()
 
 
 def test_workflow_list_includes_the_shipped_workflow(workspace: Path) -> None:
@@ -526,7 +526,7 @@ def test_a_denial_records_who_was_refused(workspace: Path) -> None:
 
 def _fake_scan(monkeypatch: pytest.MonkeyPatch, hosts: list[Any], claims: list[Any]) -> None:
     """Replace the network parts of `scan`, leaving its wiring under test."""
-    monkeypatch.setattr("fleetctl.core.discovery.scan.Sweeper", lambda *a, **k: type("S", (), {"sweep": lambda self, subnet: hosts})())
+    monkeypatch.setattr("fleetctl.cli.main.Sweeper", lambda *a, **k: type("S", (), {"sweep": lambda self, subnet: hosts})())
     monkeypatch.setattr("fleetctl.core.discovery.scan.claim_hosts", lambda hosts, packs, connect: claims)
 
 

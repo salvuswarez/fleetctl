@@ -5,14 +5,15 @@ from __future__ import annotations
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from fleetctl.cli.bootstrap import Container
+from fleetctl.core.effects import Effect
 from fleetctl.core.errors import FleetError
 from fleetctl.core.inventory.device import normalize_display_name, normalize_tag
 from fleetctl.core.observability.audit import AuditEvent, AuditKind, Outcome
 from fleetctl.core.observability.correlation import correlate
-from fleetctl.core.operations.registry import OperationHandle, OperationStatus
+from fleetctl.core.operations.registry import OperationStatus
 from fleetctl.core.policy import Verdict
 from fleetctl.core.registry import RegisteredStep
 from fleetctl.core.transport.exclusion import DeviceBusyError
@@ -422,15 +423,23 @@ class Toolkit:
             `PolicyDenied`: If the policy refuses outright.  <br>
         """
         step, op_id = self._authorize(step_id, device_id, approve=approve)
+        flags = dict(params or {})
 
-        # Checked here as well as in the runner so a busy device is an error
-        # the caller sees, not an operation that fails a moment later.
-        busy = self.container.operations.running_for(device_id) if device_id else None
+        # Registered before dispatch, so the id returned below can be polled
+        # and cancelled while the work still waits for its device. It also
+        # makes a busy device an error the caller sees, not an operation that
+        # fails a moment later.
+        operations = self.container.operations
+        busy = operations.reserve(op_id, step_id, device_id or "", flags)
         if busy is not None:
             raise FleetError(f"{device_id} is busy with {busy}; wait for it or cancel it before starting {step_id}")
 
-        flags = dict(params or {})
-        self.container.dispatcher.submit(op_id, lambda: self._invoke_tracked(step, device_id, flags, op_id))
+        try:
+            self.container.dispatcher.submit(op_id, lambda: self._invoke_tracked(step, device_id, flags, op_id))
+        except RuntimeError as exc:
+            # The pool refuses work once it is shutting down.
+            operations.fail_setup(op_id, step_id, device_id or "", flags, str(exc))
+            raise FleetError(f"Could not start {step_id}: {exc}") from exc
         return {"op_id": op_id, "step": step_id, "target": device_id or "fleet", "status": OperationStatus.RUNNING.value}
 
     def _invoke_tracked(self, step: RegisteredStep, device_id: str | None, flags: dict[str, Any], op_id: str) -> OperationStatus | None:
@@ -452,17 +461,10 @@ class Toolkit:
             return self._invoke(step, device_id, flags, op_id)
         except Exception as exc:  # noqa: BLE001 - any setup failure must still land the operation
             LOGGER.warning("Operation %s failed before its body ran: %s", op_id, exc)
-            operations = self.container.operations
-            # `_authorize` mints the id; `run_step` is what registers the
-            # operation. Failing before that means there is no record to fail,
-            # so it has to be created here — otherwise the panel keeps showing
-            # the id `start_step` handed it, with nothing behind it.
-            handle = OperationHandle(operations, op_id) if operations.get(op_id) else operations.start(op_id, step.spec.id, device_id or "", flags)
-            handle.log(f"Error: {exc}")
-            handle.fail(str(exc))
+            self.container.operations.fail_setup(op_id, step.spec.id, device_id or "", flags, str(exc))
             return None
 
-    def set_tag(self, device_id: str, tag: str) -> dict[str, Any]:
+    def set_tag(self, device_id: str, tag: str, *, approve: bool = False) -> dict[str, Any]:
         """Add a tag to a device.
 
         Tags are how a device opts into workflows (`targets: {tags: [kodi]}`)
@@ -478,6 +480,7 @@ class Toolkit:
         **PARAMETERS:**
             `device_id` (str): The device to tag.  <br>
             `tag` (str): Tag to add, normalized before it is stored.  <br>
+            `approve` (bool): Whether the caller approves, when the policy asks or the change would lift another device's protection.  <br>
 
         **RETURNS:**
             `dict[str, Any]`: The device's id and its tags after the change.  <br>
@@ -485,15 +488,18 @@ class Toolkit:
         **RAISES:**
             `FleetError`: If `device_id` is not in the inventory.  <br>
             `ConfigError`: If `tag` is not a usable tag.  <br>
+            `ApprovalRequired`: If approval is needed and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
         """
-        return self._apply_tag(device_id, tag, action="inventory.set_tag")
+        return self._apply_tag(device_id, tag, action="inventory.set_tag", approve=approve)
 
-    def clear_tag(self, device_id: str, tag: str) -> dict[str, Any]:
+    def clear_tag(self, device_id: str, tag: str, *, approve: bool = False) -> dict[str, Any]:
         """Remove a tag from a device.
 
         **PARAMETERS:**
             `device_id` (str): The device to untag.  <br>
             `tag` (str): Tag to remove.  <br>
+            `approve` (bool): Whether the caller approves, when the policy asks or the tag protects this device.  <br>
 
         **RETURNS:**
             `dict[str, Any]`: The device's id and its tags after the change.  <br>
@@ -501,13 +507,54 @@ class Toolkit:
         **RAISES:**
             `FleetError`: If `device_id` is not in the inventory.  <br>
             `ConfigError`: If `tag` is not a usable tag.  <br>
+            `ApprovalRequired`: If approval is needed and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
         """
         folded = normalize_tag(tag)
+        device_now = self.container.inventory.get(device_id)
+        self._authorize_inventory(
+            "inventory.clear_tag", device_id, losing={device_id: [folded]} if device_now and device_now.has_tag(folded) else {}, approve=approve
+        )
         device = self.container.inventory.clear_tag(device_id, folded)
         self._record_tag_change("inventory.clear_tag", device_id, folded)
         return {"id": device.id, "tags": list(device.tags)}
 
-    def _apply_tag(self, device_id: str, tag: str, *, action: str) -> dict[str, Any]:
+    def _authorize_inventory(self, action: str, device_id: str, *, losing: Mapping[str, Iterable[str]], approve: bool) -> None:
+        """Check a change to the inventory's tags against the policy.
+
+        `policy.protected` matches on tags, so taking one off a device can be
+        what unprotects it. Ungated, an agent refused a deploy could move the
+        tag and then deploy. Such a change always needs approval, whatever the
+        actor's own `confirm` list says.
+
+        Checked without the device: a protection that denies ``*`` would
+        otherwise refuse its own removal, leaving a protected device with no
+        way back.
+
+        **PARAMETERS:**
+            `action` (str): What is being done, matched against the actor's rules like a step id.  <br>
+            `device_id` (str): The device named by the caller.  <br>
+            `losing` (Mapping[str, Iterable[str]]): Tags each device would lose.  <br>
+            `approve` (bool): Whether the caller approves.  <br>
+
+        **RAISES:**
+            `ApprovalRequired`: If approval is needed and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
+        """
+        policy = self.container.policy
+        decision = policy.check(actor=self.actor, step_id=action, effect=Effect.MUTATING)
+        if decision.denied:
+            self._record_denial(action, device_id, decision.reason)
+            raise PolicyDenied(decision.reason)
+        if approve:
+            return
+        lifted = tuple(f"{holder} loses the {tag!r} tag, which protects it" for holder, tags in losing.items() for tag in tags if policy.protects_by_tag(tag))
+        if lifted:
+            raise ApprovalRequired(f"{action} would lift a device's protection", lifted)
+        if decision.verdict is Verdict.CONFIRM:
+            raise ApprovalRequired(decision.reason, (f"{action} on {device_id}",))
+
+    def _apply_tag(self, device_id: str, tag: str, *, action: str, approve: bool) -> dict[str, Any]:
         """Add a tag and audit it under `action`.
 
         `action` is a parameter because the audit trail is durable: entries
@@ -519,7 +566,10 @@ class Toolkit:
             `dict[str, Any]`: The device's id and its tags after the change.  <br>
         """
         folded = normalize_tag(tag)
-        device = self.container.inventory.set_tag(device_id, folded, exclusive=folded in EXCLUSIVE_TAGS)
+        exclusive = folded in EXCLUSIVE_TAGS
+        holders = [device.id for device in self.container.inventory.list() if device.id != device_id and device.has_tag(folded)] if exclusive else []
+        self._authorize_inventory(action, device_id, losing={holder: [folded] for holder in holders}, approve=approve)
+        device = self.container.inventory.set_tag(device_id, folded, exclusive=exclusive)
         self._record_tag_change(action, device_id, folded)
         return {"id": device.id, "tags": list(device.tags)}
 
@@ -541,7 +591,7 @@ class Toolkit:
                 )
             )
 
-    def set_gold_device(self, device_id: str) -> dict[str, Any]:
+    def set_gold_device(self, device_id: str, *, approve: bool = False) -> dict[str, Any]:
         """Designate `device_id` as the sole device carrying the ``gold`` tag.
 
         Which device is "gold" — the reference capture source — is picked at
@@ -555,14 +605,17 @@ class Toolkit:
 
         **PARAMETERS:**
             `device_id` (str): The device to designate.  <br>
+            `approve` (bool): Whether the caller approves, when the policy asks or `gold` protects the device now holding it.  <br>
 
         **RETURNS:**
             `dict[str, Any]`: The updated device.  <br>
 
         **RAISES:**
             `FleetError`: If `device_id` is not in the inventory.  <br>
+            `ApprovalRequired`: If approval is needed and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
         """
-        return self._apply_tag(device_id, "gold", action="inventory.set_gold_device")
+        return self._apply_tag(device_id, "gold", action="inventory.set_gold_device", approve=approve)
 
     def rename_device(self, device_id: str, name: str) -> dict[str, Any]:
         """Give a device the name fleetctl and its consumers show for it.
@@ -599,7 +652,7 @@ class Toolkit:
             )
         return {"id": device.id, "name": device.label, "display_name": device.display_name or None, "reported_name": device.name or None}
 
-    def forget_device(self, device_id: str) -> dict[str, Any]:
+    def forget_device(self, device_id: str, *, approve: bool = False) -> dict[str, Any]:
         """Drop a device from the inventory, so it returns only when a scan finds it again.
 
         A scan deliberately keeps a device it did not see: absence from one
@@ -616,12 +669,18 @@ class Toolkit:
 
         **PARAMETERS:**
             `device_id` (str): The device to forget.  <br>
+            `approve` (bool): Whether the caller approves, when the policy asks or a tag protects this device — it would come back from the next scan without it.  <br>
 
         **RETURNS:**
             `dict[str, Any]`: The id, whether a record was actually removed, the tags it carried so a caller can say what was lost, and any operations cancelled on the way out.  <br>
+
+        **RAISES:**
+            `ApprovalRequired`: If approval is needed and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
         """
         device = self.container.inventory.get(device_id)
         tags = list(device.tags) if device else []
+        self._authorize_inventory("inventory.forget_device", device_id, losing={device_id: tags}, approve=approve)
         cancelled = self._cancel_work_against(device_id)
 
         removed = self.container.inventory.forget(device_id)

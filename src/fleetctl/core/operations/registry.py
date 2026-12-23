@@ -143,6 +143,9 @@ class OperationRegistry:
     def start(self, op_id: str, step_id: str, target: str = "", params: Mapping[str, Any] | None = None) -> OperationHandle:
         """Register a running operation and return its handle.
 
+        An operation already reserved under `op_id` is continued, keeping its
+        start time and any cancellation asked for while it waited.
+
         **PARAMETERS:**
             `op_id` (str): Unique operation id.  <br>
             `step_id` (str): Which step is running.  <br>
@@ -153,9 +156,56 @@ class OperationRegistry:
             `OperationHandle`: Handle for the work to report through.  <br>
         """
         with self._lock:
-            self._operations[op_id] = Operation(id=op_id, step_id=step_id, target=target, params=dict(params or {}))
-            self._evict_locked()
+            self._start_locked(op_id, step_id, target, params)
         return OperationHandle(self, op_id)
+
+    def reserve(self, op_id: str, step_id: str, target: str = "", params: Mapping[str, Any] | None = None) -> str | None:
+        """Register an operation before its work begins, unless its target is already busy.
+
+        For work handed to a background thread, which may wait a long time for
+        its device. Until it was registered it could be neither seen nor
+        cancelled, and a second one was accepted on top of it. Checking and
+        registering share one lock, so two callers cannot both win.
+
+        **PARAMETERS:**
+            `op_id` (str): Unique operation id.  <br>
+            `step_id` (str): Which step will run.  <br>
+            `target` (str): Device id, empty for fleet-level work, which never contends.  <br>
+            `params` (Mapping[str, Any] | None): Flags the run was given.  <br>
+
+        **RETURNS:**
+            `str | None`: ``None`` when reserved, otherwise the id of the operation holding `target`.  <br>
+        """
+        with self._lock:
+            busy = self._running_for_locked(target) if target else None
+            if busy is None:
+                self._start_locked(op_id, step_id, target, params)
+            return busy
+
+    def fail_setup(self, op_id: str, step_id: str, target: str, params: Mapping[str, Any] | None, message: str) -> None:
+        """Record that an operation failed before its step body ran, registering it if nothing had yet.
+
+        **PARAMETERS:**
+            `op_id` (str): The operation.  <br>
+            `step_id` (str): Which step it was for.  <br>
+            `target` (str): Device id, empty for fleet-level work.  <br>
+            `params` (Mapping[str, Any] | None): Flags the run was given.  <br>
+            `message` (str): What went wrong.  <br>
+        """
+        existing = self.get(op_id)
+        if existing is not None and existing.status.is_terminal:
+            return  # its own outcome is already recorded
+        handle = self.start(op_id, step_id, target, params)
+        handle.log(f"Error: {message}")
+        handle.fail(message)
+
+    def _start_locked(self, op_id: str, step_id: str, target: str, params: Mapping[str, Any] | None) -> None:
+        existing = self._operations.get(op_id)
+        if existing is not None and existing.status is OperationStatus.RUNNING:
+            existing.params = dict(params or {})
+            return
+        self._operations[op_id] = Operation(id=op_id, step_id=step_id, target=target, params=dict(params or {}))
+        self._evict_locked()
 
     def get(self, op_id: str) -> Operation | None:
         """RETURNS: Operation | None: The operation, if tracked."""
@@ -170,10 +220,10 @@ class OperationRegistry:
     def running_for(self, target: str) -> str | None:
         """RETURNS: str | None: Id of a running operation against `target`, if any."""
         with self._lock:
-            for operation in self._operations.values():
-                if operation.target == target and operation.status is OperationStatus.RUNNING:
-                    return operation.id
-        return None
+            return self._running_for_locked(target)
+
+    def _running_for_locked(self, target: str) -> str | None:
+        return next((op.id for op in self._operations.values() if op.target == target and op.status is OperationStatus.RUNNING), None)
 
     def request_cancel(self, op_id: str) -> bool:
         """Ask a running operation to stop at its next step boundary.
