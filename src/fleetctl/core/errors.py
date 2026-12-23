@@ -44,6 +44,11 @@ class DeviceUnauthorizedError(TransportError):
         `detail` (str): What the underlying transport reported.  <br>
     """
 
+    # Whether the device turned the key down, as opposed to the exchange ending
+    # before it could say. Only a refusal is evidence against a device that
+    # accepted this key before.
+    key_refused = True
+
     def __init__(self, target: str, detail: str = "") -> None:
         super().__init__(f"{target} is reachable but did not authorize this key" + (f": {detail}" if detail else ""), target=target)
         self.detail = detail
@@ -82,6 +87,8 @@ class DeviceHandshakeTimeoutError(DeviceUnauthorizedError):
         self.detail = detail
         self.timeout_s = timeout_s
         self.prompted = prompted
+        # Being shown the prompt means the signature was already refused.
+        self.key_refused = prompted is True
 
 
 class DeviceClosedHandshakeError(DeviceUnauthorizedError):
@@ -114,6 +121,7 @@ class DeviceClosedHandshakeError(DeviceUnauthorizedError):
         )
         self.detail = detail
         self.likely_cause = cause
+        self.key_refused = False
 
 
 class UnsupportedCapabilityError(TransportError):

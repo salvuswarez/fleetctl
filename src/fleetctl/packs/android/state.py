@@ -106,7 +106,9 @@ class AndroidStateManager:
             self._transport.put(archive, staged, effect=Effect.DESTRUCTIVE)
 
             if self._quirks.split_gzip:
-                self._transport.exec(f"gzip -d {shlex.quote(staged)}", timeout_s=timeout)
+                # Checked, and before the old members are removed: storage that
+                # fills here would otherwise cost the device its only profile.
+                self._run_checked(f"gzip -d {shlex.quote(staged)}", timeout)
                 unpack_from = plain
             else:
                 unpack_from = staged
@@ -116,7 +118,7 @@ class AndroidStateManager:
             self._transport.exec(f"mkdir -p {shlex.quote(root)}")
 
             extract = "tar xf" if self._quirks.split_gzip else "tar xzf"
-            self._transport.exec(f"{extract} {shlex.quote(unpack_from)} -C {shlex.quote(root)}", timeout_s=timeout)
+            self._run_checked(f"{extract} {shlex.quote(unpack_from)} -C {shlex.quote(root)}", timeout)
         finally:
             self._discard(staged, plain)
 

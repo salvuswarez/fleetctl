@@ -113,6 +113,10 @@ class Policy:
         """RETURNS: ActorRule | None: The first rule matching `actor`, if any."""
         return next((rule for rule in self.actors if rule.matches(actor)), None)
 
+    def protects_by_tag(self, tag: str) -> bool:
+        """RETURNS: bool: Whether any protection matches on `tag`, so that removing it could lift one."""
+        return any(tag in rule.tags for rule in self.protected)
+
     def check(self, *, actor: str, step_id: str, effect: Effect, device: Device | None = None) -> Decision:
         """Decide whether one action may proceed.
 
@@ -190,13 +194,27 @@ class Policy:
 def _protected_rule(entry: Any) -> ProtectedRule:
     if not isinstance(entry, Mapping):
         raise ConfigError("each policy.protected entry must be a mapping", key="policy.protected")
-    match = entry.get("match", {}) or {}
+    match = entry.get("match") or {}
+    if not isinstance(match, Mapping):
+        raise ConfigError("policy.protected[].match must be a mapping of `tags` and/or `ids`", key="policy.protected")
+    # Both spellings: directly on the entry, and nested under `match`.
+    tags = (*_names(match, "tags"), *_names(entry, "tags"))
+    ids = (*_names(match, "ids"), *_names(entry, "ids"))
+    if not tags and not ids:
+        # It would match nothing, and read as protection nobody has.
+        raise ConfigError("each policy.protected entry needs `tags` or `ids`; without either it protects nothing", key="policy.protected")
     return ProtectedRule(
-        tags=tuple(match.get("tags", ())),
-        ids=tuple(match.get("ids", ())),
+        tags=tags,
+        ids=ids,
         deny=tuple(entry.get("deny", ())),
         reason=str(entry.get("reason", "")),
     )
+
+
+def _names(source: Mapping[str, Any], key: str) -> tuple[str, ...]:
+    """RETURNS: tuple[str, ...]: The names under `key`. A bare string is one name, not a sequence of letters."""
+    value = source.get(key) or ()
+    return (value,) if isinstance(value, str) else tuple(str(item) for item in value)
 
 
 def _actor_rule(pattern: str, entry: Any) -> ActorRule:

@@ -200,14 +200,7 @@ def read_display(context: DeviceStepContext) -> StepResult:
         context.handle.log(f"{context.device.id} reports no display calibration")
         return StepResult(summary=f"{context.device.id}: no display calibration", facts={})
 
-    device = context.inventory.get(context.device.id)
-    if device is not None:
-        app_vars = dict(device.vars)
-        kodi_vars = dict(app_vars.get(APP_ID) or {})
-        kodi_vars["display"] = display
-        app_vars[APP_ID] = kodi_vars
-        stored = device.model_copy(update={"vars": app_vars})
-        context.inventory.save([stored if other.id == device.id else other for other in context.inventory.list()])
+    context.inventory.set_app_var(context.device.id, APP_ID, "display", display)
 
     context.handle.log(f"{context.device.id}: {display}")
     return StepResult(summary=f"{context.device.id}: display calibration recorded", facts=dict(display))

@@ -221,7 +221,8 @@ class Scanner:
             return outcome
 
         devices = [claim.device for claim in outcome.recordable if claim.device is not None]
-        result = self.inventory.reconcile(devices)
+        inconclusive = {claim.host.address for claim in outcome.recordable if claim.unauthorized and not claim.key_refused}
+        result = self.inventory.reconcile(devices, inconclusive=inconclusive)
         note(f"{result.added} added, {result.updated} updated")
         if result.collapsed:
             note(f"{result.collapsed} duplicate record(s) collapsed")

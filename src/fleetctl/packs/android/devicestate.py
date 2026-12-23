@@ -16,7 +16,7 @@ Two things a live device settled that the documentation would not:
   device carried between 2 and 5 splits. `pm list packages -f` reports only
   the base, and installing that alone yields an app missing its density,
   language and ABI resources — so the paths come from `pm path` per package
-  and go back through `pm install-multiple`.
+  and go back through one `pm` install session.
 - **The install directory is readable but not listable.** Every APK pulled
   cleanly by absolute path; none would have been found by listing.
 """
@@ -128,7 +128,7 @@ class InstalledPackage:
 
     @property
     def is_split(self) -> bool:
-        """RETURNS: bool: Whether this package needs `pm install-multiple` rather than `pm install`."""
+        """RETURNS: bool: Whether this package needs an install session rather than `pm install`."""
         return len(self.apks) > 1
 
 
@@ -204,11 +204,14 @@ class AndroidDeviceStateManager:
             settings by namespace, and the ``<namespace>.<key>`` names withheld
             by `never_capture` — reported rather than dropped silently, because
             a snapshot that quietly omits things is not a snapshot.  <br>
+
+        **RAISES:**
+            `CommandFailedError`: If a namespace could not be read. A dropped connection must not record a device with no settings.  <br>
         """
         captured: dict[str, dict[str, str]] = {}
         withheld: list[str] = []
         for namespace in self._policy.capture_namespaces:
-            output = self._transport.exec_ok(f"settings list {shlex.quote(namespace)}", effect=Effect.READ)
+            output = self._transport.exec(f"settings list {shlex.quote(namespace)}", effect=Effect.READ)
             entries: dict[str, str] = {}
             for key, value in parse_settings(output).items():
                 if self._policy.is_capturable(namespace, key):
@@ -231,10 +234,18 @@ class AndroidDeviceStateManager:
 
         **RETURNS:**
             `PackageInventory`: What the device reported.  <br>
+
+        **RAISES:**
+            `CommandFailedError`: If the device could not be read.  <br>
+            `TransportError`: If it reported no packages at all, which no running Android device does.  <br>
         """
-        third_party_names = _package_names(self._transport.exec_ok("pm list packages -3", effect=Effect.READ))
-        every_name = _package_names(self._transport.exec_ok("pm list packages", effect=Effect.READ))
-        disabled = _package_names(self._transport.exec_ok("pm list packages -d", effect=Effect.READ))
+        third_party_names = _package_names(self._transport.exec("pm list packages -3", effect=Effect.READ))
+        every_name = _package_names(self._transport.exec("pm list packages", effect=Effect.READ))
+        disabled = _package_names(self._transport.exec("pm list packages -d", effect=Effect.READ))
+        if not every_name:
+            raise TransportError(
+                f"{self._transport.target} reported no installed packages; refusing to record an empty snapshot", target=self._transport.target
+            )
 
         third_party: list[InstalledPackage] = []
         for name in third_party_names:
@@ -255,7 +266,7 @@ class AndroidDeviceStateManager:
             `destination` (Path): Directory to write into; created if absent.  <br>
 
         **RETURNS:**
-            `list[Path]`: The files written, in the order `pm path` reported them — base first, which is the order `pm install-multiple` wants.  <br>
+            `list[Path]`: The files written, in the order `pm path` reported them — base first, which is the order an install session wants.  <br>
 
         **RAISES:**
             `TransportError`: If a pull failed, or produced something that is not an APK.  <br>
@@ -315,8 +326,8 @@ class AndroidDeviceStateManager:
     def install(self, package_name: str, apks: Sequence[Path]) -> None:
         """Reinstall a package from the APKs a snapshot carried.
 
-        A split package goes back through `pm install-multiple`, which is the
-        only command that installs a base and its splits as one package. The
+        A split package goes back through one install session, the only way
+        the device installs a base and its splits as one package. The
         staging directory comes from the pack's quirks and is deliberately not
         external storage: from Android 11 `/sdcard` is a FUSE mount the
         installer has no permission to read, so an install from there fails
@@ -344,16 +355,17 @@ class AndroidDeviceStateManager:
                 self._transport.put(apk, remote, effect=Effect.DESTRUCTIVE)
                 staged.append(remote)
 
-            quoted = " ".join(shlex.quote(remote) for remote in staged)
-            command = f"pm install-multiple -r {quoted}" if len(staged) > 1 else f"pm install -r {quoted}"
-            self._transport.exec(command, effect=Effect.DESTRUCTIVE, timeout_s=_install_timeout(apks))
+            timeout = _install_timeout(apks)
+            if len(staged) > 1:
+                actions.install_split_package(self._transport, staged, timeout_s=timeout)
+            else:
+                actions.run_pm(self._transport, f"install -r {shlex.quote(staged[0])}", timeout_s=timeout)
         finally:
             for remote in staged:
                 self._transport.exec_ok(f"rm -f {shlex.quote(remote)}", effect=Effect.DESTRUCTIVE)
 
-        # `pm install` reports failure on stdout and the transport reads no
-        # exit status, so re-reading the package list is the only honest
-        # evidence that anything happened.
+        # `pm` said `Success`; this also confirms the APKs were the package the
+        # snapshot named.
         if not actions.installed_version(self._transport, package_name):
             raise TransportError(f"Install reported no error but {package_name} is not present afterwards", target=self._transport.target)
 
@@ -361,7 +373,7 @@ class AndroidDeviceStateManager:
 
     def _apk_paths(self, package: str) -> tuple[str, ...]:
         """RETURNS: tuple[str, ...]: Every APK path `pm path` reports, base first."""
-        output = self._transport.exec_ok(f"pm path {shlex.quote(package)}", effect=Effect.READ)
+        output = self._transport.exec(f"pm path {shlex.quote(package)}", effect=Effect.READ)
         return tuple(line.partition(":")[2].strip() for line in output.splitlines() if line.strip().startswith("package:"))
 
 
@@ -381,7 +393,7 @@ def apk_filename(package: str, remote: str, index: int) -> str:
     The on-device basename is not unique across packages — every base APK is
     called `base.apk` — and the split names carry the randomised install
     directory's meaning nowhere. Prefixing the package and the index keeps the
-    order `pm install-multiple` needs, in the filename itself.
+    order an install session needs, in the filename itself.
 
     **RETURNS:**
         `str`: A filename unique within one snapshot.  <br>

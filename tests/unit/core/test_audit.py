@@ -237,3 +237,39 @@ def test_tampering_inside_a_later_segment_is_still_caught() -> None:
     # Assert
     assert intact is False
     assert first_bad == 2
+
+
+def test_two_writers_on_one_directory_keep_one_unbroken_chain(tmp_path: Path) -> None:
+    """The CLI and Home Assistant share a trail. Each remembered its own last
+    record, so ordinary use of both verified as tampering."""
+    # Arrange
+    first = ChainedAuditWriter(JsonlAuditSink(tmp_path))
+    second = ChainedAuditWriter(JsonlAuditSink(tmp_path))
+
+    # Act
+    for index in range(4):
+        (first if index % 2 else second).write(AuditEvent.build(AuditKind.EXEC, f"cmd-{index}"))
+    written = JsonlAuditSink(tmp_path).read_all()
+
+    # Assert
+    assert [event.seq for event in written] == [0, 1, 2, 3]
+    assert verify_chain(written) == (True, None)
+
+
+def test_the_newest_record_is_found_past_a_torn_final_line(tmp_path: Path) -> None:
+    # Arrange
+    sink = JsonlAuditSink(tmp_path)
+    ChainedAuditWriter(sink).write(AuditEvent.build(AuditKind.EXEC, "whole"))
+    with open(next(tmp_path.glob("*.jsonl")), "a", encoding="utf-8") as handle:
+        handle.write('{"seq": 1, "act')
+
+    # Act
+    last = sink.last()
+
+    # Assert
+    assert last is not None and last.action == "whole"
+
+
+def test_an_empty_trail_has_no_newest_record(tmp_path: Path) -> None:
+    # Act / Assert
+    assert JsonlAuditSink(tmp_path / "absent").last() is None

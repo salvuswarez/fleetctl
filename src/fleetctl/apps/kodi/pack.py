@@ -140,6 +140,8 @@ class KodiApp:
     """
 
     id = APP_ID
+    # What a build is made from, so the composition root can pick a default.
+    source_kind = steps.CAPTURES
 
     def __init__(self, profile: str = DEFAULT_PROFILE, overrides: Mapping[str, Any] | None = None) -> None:
         self._profile = profile

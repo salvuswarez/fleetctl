@@ -150,6 +150,13 @@ class SshSettings:
         )
 
 
+def _channel_errors() -> tuple[type[Exception], ...]:
+    """RETURNS: tuple[type[Exception], ...]: Everything a dead session raises. paramiko's own two derive from neither `OSError` nor `EOFError`, so a host that slept mid-session escaped the transport's contract."""
+    import paramiko
+
+    return (OSError, EOFError, paramiko.SSHException, paramiko.SFTPError)
+
+
 class SshTransport:
     """A `Transport` over SSH, for any host with a POSIX shell.
 
@@ -271,10 +278,11 @@ class SshTransport:
             `TransportError`: If the transfer failed or the remote size did not match.  <br>
         """
         expected = local_path.stat().st_size
+        broken = _channel_errors()
         try:
             self._channel().put(str(local_path), remote_path)
             written = int(self._channel().stat(remote_path).st_size or 0)
-        except OSError as exc:
+        except broken as exc:
             raise TransportError(f"SFTP upload to {remote_path} failed: {exc}", target=self._address) from exc
 
         # A silently truncated upload is the exact failure the predecessor hit
@@ -293,9 +301,10 @@ class SshTransport:
             `TransportError`: If the transfer failed.  <br>
         """
         local_path.parent.mkdir(parents=True, exist_ok=True)
+        broken = _channel_errors()
         try:
             self._channel().get(remote_path, str(local_path))
-        except OSError as exc:
+        except broken as exc:
             raise TransportError(f"SFTP download of {remote_path} failed: {exc}", target=self._address) from exc
         return local_path.stat().st_size
 
@@ -327,12 +336,13 @@ class SshTransport:
         # `sudo -n` never prompts: a password prompt on a non-interactive
         # channel would hang until the timeout instead of failing.
         wrapped = f"sudo -n {command}" if self._use_sudo else command
+        broken = _channel_errors()
         try:
             _, stdout, stderr = self._client.exec_command(wrapped, timeout=timeout_s or _SHELL_TIMEOUT_S)
             out = stdout.read().decode("utf-8", errors="replace")
             err = stderr.read().decode("utf-8", errors="replace")
             status = int(stdout.channel.recv_exit_status())
-        except (OSError, EOFError) as exc:
+        except broken as exc:
             raise CommandFailedError(f"SSH channel failed: {exc}", target=self._address, command=command) from exc
         return out, err, status
 

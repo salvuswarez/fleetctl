@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ class AdbKeyStore:
     def __init__(self, key_dir: Path, audit: ChainedAuditWriter | None = None) -> None:
         self._key_dir = key_dir
         self._audit = audit
-        self._state = self._shared.setdefault(str(key_dir.resolve()), {"signer": None, "fingerprint": "", "recorded": set()})
+        self._state = self._shared.setdefault(str(key_dir.resolve()), {"signer": None, "fingerprint": "", "recorded": set(), "lock": threading.Lock()})
 
     @property
     def _signer(self) -> Any:
@@ -79,8 +80,12 @@ class AdbKeyStore:
         **RETURNS:**
             `PythonRSASigner`: Signer used to authenticate ADB connections.  <br>
         """
-        if self._signer is None:
-            self._signer = self._load()
+        # Discovery probes several hosts at once. Unguarded, each thread found
+        # no key, generated its own, and had its device approve one that the
+        # next thread then overwrote on disk.
+        with self._state["lock"]:
+            if self._signer is None:
+                self._signer = self._load()
         self._record_use(target)
         return self._signer
 

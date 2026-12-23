@@ -215,3 +215,35 @@ def test_a_pack_step_resolves_no_profile(container: Container) -> None:
 
     # Act / Assert
     assert _app_profile(container, "steamdeck", device) == ""
+
+
+def _tag_gold(container: Container, device_id: str) -> None:
+    container.inventory.set_tag(device_id, "gold", exclusive=True)
+
+
+def test_an_unnamed_source_is_the_gold_devices_capture_not_the_newest(container: Container, tmp_path: Path) -> None:
+    """A Deck backed up before a refresh became the source of a build every
+    stick then took."""
+    # Arrange
+    _tag_gold(container, "stick-1")
+    wanted = _publish_capture(container, tmp_path, "stick-1_1.tar.gz", "stick-1")
+    _publish_capture(container, tmp_path, "deck-1_9.tar.gz", "deck-1")
+    flags: dict[str, Any] = {}
+
+    # Act
+    _transforms_for(container, "kodi", flags)
+
+    # Assert
+    assert flags["source"] == wanted
+
+
+@pytest.mark.parametrize(("tagged", "message"), [(False, "tagged 'gold'"), (True, "has no capture")])
+def test_a_build_with_nothing_to_stand_for_the_fleet_is_refused(container: Container, tmp_path: Path, tagged: bool, message: str) -> None:
+    # Arrange
+    if tagged:
+        _tag_gold(container, "stick-1")
+    _publish_capture(container, tmp_path, "deck-1_9.tar.gz", "deck-1")
+
+    # Act / Assert
+    with pytest.raises(click.ClickException, match=message):
+        _transforms_for(container, "kodi", {})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
@@ -74,3 +75,16 @@ def test_a_download_that_does_not_match_the_pin_is_refused_and_not_cached(tmp_pa
     with pytest.raises(FleetError, match="refusing to install it"):
         tools.fetch(lambda url: b"something else")
     assert list(tools.cache_dir.glob("busybox-*")) == []
+
+
+def test_a_failed_download_is_reported_as_the_projects_own_error(tmp_path: Path) -> None:
+    """A scan continues past a `FleetError` on one box. A bare `URLError`
+    ended it, and every device after that box went unrecorded."""
+
+    # Arrange
+    def offline(url: str) -> bytes:
+        raise URLError("no route to host")
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="Could not download busybox"):
+        _tools(tmp_path).fetch(offline)

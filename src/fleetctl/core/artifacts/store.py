@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,9 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.errors import ArtifactError
+
+# A payload carries this suffix until it is whole, and `list` skips it.
+UPLOADING = ".uploading"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,12 +26,14 @@ class ArtifactInfo:
         `size` (int): Size in bytes.  <br>
         `created_at` (str): ISO-8601 creation timestamp.  <br>
         `meta` (Mapping[str, Any]): Sidecar metadata, empty when absent or unreadable.  <br>
+        `meta_error` (str): Why a sidecar that exists could not be read, empty otherwise. "Has no metadata" and "could not say" lead to different decisions: treating the second as the first sent a build past the checks on what it was made for.  <br>
     """
 
     ref: ArtifactRef
     size: int = 0
     created_at: str = ""
     meta: Mapping[str, Any] = field(default_factory=dict)
+    meta_error: str = ""
 
 
 @runtime_checkable
@@ -41,7 +47,14 @@ class ArtifactStore(Protocol):
         """Retrieve `ref` into `local_path` and return it."""
 
     def list(self, kind: str) -> list[ArtifactInfo]:
-        """RETURNS: list[ArtifactInfo]: Everything under `kind`, newest first."""
+        """List everything under `kind`, newest first.
+
+        **RETURNS:**
+            `list[ArtifactInfo]`: Descriptions, empty only when the store holds none.  <br>
+
+        **RAISES:**
+            `ArtifactError`: If the store could not be listed.  <br>
+        """
 
     def exists(self, ref: ArtifactRef) -> bool:
         """RETURNS: bool: Whether `ref` is present."""
@@ -88,23 +101,32 @@ class LocalArtifactStore:
         return self._root / ref.kind / ref.meta_name
 
     def put(self, local_path: Path, ref: ArtifactRef, *, meta: Mapping[str, Any] | None = None) -> ArtifactInfo:
-        """Copy `local_path` into the store under `ref`.
+        """Copy `local_path` into the store under `ref`, publishing it by rename.
+
+        A copy cut short under the real name lists as the newest artifact and
+        deploys like a whole one.
 
         **RETURNS:**
             `ArtifactInfo`: Description of what was stored.  <br>
 
         **RAISES:**
-            `ArtifactError`: If `local_path` does not exist.  <br>
+            `ArtifactError`: If `local_path` does not exist, or could not be stored.  <br>
         """
         if not local_path.is_file():
             raise ArtifactError(f"No such file to store: {local_path}", ref=ref.wire)
         destination = self._path(ref)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_path, destination)
-
+        staged = destination.with_name(destination.name + UPLOADING)
         created_at = datetime.now(timezone.utc).isoformat()
-        record = {"created_at": created_at, "size": destination.stat().st_size, **(meta or {})}
-        self._meta_path(ref).write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(local_path, staged)
+            record = {"created_at": created_at, "size": staged.stat().st_size, **(meta or {})}
+            self._meta_path(ref).write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+            staged.replace(destination)
+        except OSError as exc:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
+            raise ArtifactError(f"Could not store {ref.wire}: {exc}", ref=ref.wire) from exc
         return ArtifactInfo(ref=ref, size=record["size"], created_at=created_at, meta=record)
 
     def get(self, ref: ArtifactRef, local_path: Path) -> Path:
@@ -134,10 +156,12 @@ class LocalArtifactStore:
             return []
         found: list[ArtifactInfo] = []
         for path in directory.iterdir():
-            if not path.is_file() or path.name.endswith(".meta.json"):
+            if not path.is_file() or path.name.endswith((".meta.json", UPLOADING)):
                 continue
             ref = ArtifactRef(kind=kind, name=path.name)
-            found.append(ArtifactInfo(ref=ref, size=path.stat().st_size, created_at=self._created_at(ref, path), meta=self._meta(ref)))
+            meta, error = self._meta(ref)
+            created_at = str(meta.get("created_at") or "") or datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+            found.append(ArtifactInfo(ref=ref, size=path.stat().st_size, created_at=created_at, meta=meta, meta_error=error))
         return sorted(found, key=lambda info: (info.created_at, info.ref.name), reverse=True)
 
     def exists(self, ref: ArtifactRef) -> bool:
@@ -163,18 +187,30 @@ class LocalArtifactStore:
             raise ArtifactError(f"No artifacts of kind {kind!r}", ref=kind)
         return found[0].ref
 
-    def _meta(self, ref: ArtifactRef) -> Mapping[str, Any]:
+    def _meta(self, ref: ArtifactRef) -> tuple[Mapping[str, Any], str]:
+        """RETURNS: tuple[Mapping[str, Any], str]: The sidecar's contents, and why it could not be read if it exists and could not be."""
         path = self._meta_path(ref)
         if not path.is_file():
-            return {}
+            return {}, ""
         try:
-            loaded: Any = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return loaded if isinstance(loaded, dict) else {}
+            return parse_meta(path.read_text(encoding="utf-8")), ""
+        except (OSError, ValueError) as exc:
+            return {}, str(exc)
 
-    def _created_at(self, ref: ArtifactRef, path: Path) -> str:
-        recorded = self._meta(ref).get("created_at")
-        if isinstance(recorded, str) and recorded:
-            return recorded
-        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+
+def parse_meta(text: str) -> dict[str, Any]:
+    """Parse a sidecar.
+
+    **PARAMETERS:**
+        `text` (str): Its contents.  <br>
+
+    **RETURNS:**
+        `dict[str, Any]`: The recorded metadata.  <br>
+
+    **RAISES:**
+        `ValueError`: If it is not a JSON object.  <br>
+    """
+    loaded: Any = json.loads(text)
+    if not isinstance(loaded, dict):
+        raise ValueError("sidecar is not a JSON object")
+    return loaded

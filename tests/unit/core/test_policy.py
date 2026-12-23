@@ -178,3 +178,26 @@ def test_a_malformed_policy_is_rejected(raw: dict[str, object]) -> None:
 
 def test_permissive_allows_every_actor() -> None:
     assert permissive().check(actor="whoever", step_id="anything", effect=Effect.DESTRUCTIVE).allowed
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"tags": ["reference"]}, {"tags": "reference"}, {"ids": ["ref-1"]}, {"match": {"tags": "reference"}}, {"match": {"ids": "ref-1"}}],
+    ids=["tags", "one-tag", "ids", "match-one-tag", "match-one-id"],
+)
+def test_protection_applies_however_the_rule_is_spelled(entry: dict[str, object], reference: Device, ordinary: Device) -> None:
+    """`tags` written directly on the entry was ignored, and the rule then
+    matched nothing: a fleet that read as protected was not."""
+    # Arrange
+    policy = Policy.from_mapping({"protected": [{**entry, "deny": ["*"]}], "actors": {"*": {"allow": ["*"]}}})
+
+    # Act / Assert
+    assert policy.check(actor="cli:a", step_id="kodi.deploy", effect=Effect.DESTRUCTIVE, device=reference).denied
+    assert policy.check(actor="cli:a", step_id="kodi.deploy", effect=Effect.DESTRUCTIVE, device=ordinary).allowed
+
+
+@pytest.mark.parametrize("entry", [{"deny": ["*"]}, {"tag": ["reference"]}, {"match": {}}, {"match": ["reference"]}])
+def test_a_protection_that_would_match_nothing_is_refused(entry: dict[str, object]) -> None:
+    # Act / Assert
+    with pytest.raises(ConfigError):
+        Policy.from_mapping({"protected": [entry]})

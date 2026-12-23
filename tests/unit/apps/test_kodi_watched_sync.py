@@ -404,7 +404,13 @@ SD_TV = "/run/media/deck/SC400/kodi/Library/TVShows/"
 HOME_TV = "smb://192.168.1.50/Kodi/TVShows/"
 SEASON = "Example Show (2024)/Season 2/"
 TMDBHELPER_SETTINGS = posixpath.join(ROOT, "userdata/addon_data/plugin.video.themoviedb.helper/settings.xml")
-LIBRARY_SCRIPT = {**VIDEO_SCRIPT, f"test -f {TMDBHELPER_SETTINGS} && echo present": "present\n"}
+UNPACK_LIBRARY = f"tar --skip-old-files -xf {shlex.quote(SD_TV + '.fleetctl-library.tar')} -C {shlex.quote(SD_TV)}"
+LIBRARY_SCRIPT = {
+    **VIDEO_SCRIPT,
+    f"test -f {TMDBHELPER_SETTINGS} && echo present": "present\n",
+    f"mkdir -p {shlex.quote(SD_TV)}": "",
+    UNPACK_LIBRARY: "",
+}
 SETTINGS_XML = f'<settings version="2"><setting id="tvshows_library">{SD_TV}</setting><setting id="movies_library" default="true"></setting></settings>'
 LIBRARY_PLAY = PluginPlay(1, "2026-12-14 15:52:30")
 
@@ -444,10 +450,7 @@ def test_pull_writes_homes_library_into_the_devices_library_folder(
     assert set(archive.getnames()) == {"Example Show (2024)/tvshow.nfo", SEASON + "S02E01 - Pilot.strm", SEASON + "S02E02 - Next.strm"}
     strm = archive.extractfile(SEASON + "S02E01 - Pilot.strm")
     assert strm is not None and strm.read().decode() == PLAY_ROOT + "?info=play&tmdb_type=tv&islocal=True&tmdb_id=1000&season=2&episode=1"
-    assert (
-        f"tar --skip-old-files -xf {shlex.quote(SD_TV + '.fleetctl-library.tar')} -C {shlex.quote(SD_TV)} && rm -f {shlex.quote(SD_TV + '.fleetctl-library.tar')}"
-        in transport.commands()
-    )
+    assert UNPACK_LIBRARY in transport.commands()
     assert result.facts["library_files"] == 3
 
 
@@ -511,3 +514,25 @@ def test_push_carries_library_viewing_onto_the_same_file_at_home_and_nothing_els
     assert at_home[(HOME_TV + SEASON, "S02E02 - Next.strm")] == trip
     assert (HOME_TV + SEASON, "S02E09 - Unknown.strm") not in at_home
     assert sqlite3.connect(home_videos).execute("SELECT COUNT(*) FROM files").fetchone() == (2,)
+
+
+def test_a_library_that_does_not_unpack_marks_nothing_watched(
+    device_context: Any, tmp_path: Path, home: Path, opener: Any, home_videos: Path, plays_opener: Any, video_bytes: Any
+) -> None:
+    """Watched rows for files that never arrived are rows Kodi's next clean
+    deletes. The failure used to be swallowed and the step reported success."""
+    # Arrange
+    _sqlite_bytes(home, WatchedList())
+    _home_library(home_videos)
+    seed = video_bytes(tmp_path / "seed-videos.db", {})
+    transport = FileTransport(
+        responses=LIBRARY_SCRIPT, failures={UNPACK_LIBRARY: "No space left on device"}, files={VIDEO: seed, TMDBHELPER_SETTINGS: SETTINGS_XML.encode()}
+    )
+
+    # Act
+    with pytest.raises(CommandFailedError):
+        WatchedSync(opener, plays_opener).pull(_context(device_context, transport))
+
+    # Assert
+    assert transport.files[VIDEO] == seed
+    assert f"rm -f {shlex.quote(SD_TV + '.fleetctl-library.tar')}" in transport.commands()

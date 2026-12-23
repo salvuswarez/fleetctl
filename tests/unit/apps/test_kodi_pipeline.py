@@ -19,12 +19,13 @@ from fleetctl.apps.kodi.transforms.addons import PruneAddons
 from fleetctl.apps.kodi.transforms.settings import ApplySettings
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.store import LocalArtifactStore
+from fleetctl.core.effects import Effect
 from fleetctl.core.errors import ArtifactError, FleetError
 from fleetctl.core.inventory.device import Device
 from fleetctl.core.inventory.store import DeviceStore
 from fleetctl.core.observability.audit import ChainedAuditWriter, InMemoryAuditSink
 from fleetctl.core.operations.registry import OperationRegistry
-from fleetctl.core.state import StateManager
+from fleetctl.core.state import AppStateSpec, StateManager
 from fleetctl.core.transport.auditing import AuditingTransport
 from fleetctl.core.transport.fake import FakeTransport
 from fleetctl.core.workflow.step import DeviceStepContext, TransformStepContext
@@ -34,6 +35,7 @@ from fleetctl.packs.android.state import AndroidStateManager
 
 FIRE_OS = AndroidQuirks(split_gzip=True, push_via_netcat=True, verify_disable_user=True)
 ROOT = "/sdcard/Android/data/org.xbmc.kodi/files/.kodi"
+DONE = "__fleetctl_done__"
 CLEAR_STAGING = "rm -rf /sdcard/fleetctl && mkdir -p /sdcard/fleetctl"
 
 
@@ -125,20 +127,20 @@ def test_build_applies_every_transform_and_publishes_a_flat_archive(tmp_path: Pa
     assert "addons/script.module.dep" in names
 
 
-def test_build_defaults_to_the_latest_capture(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+def test_build_refuses_to_guess_which_capture_to_use(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """The newest capture may be anyone's. Defaulting to it shipped whichever
+    device was captured last to the whole fleet."""
     # Arrange
     context = _transform_context(tmp_path, store, {})
 
-    # Act
-    result = steps.build(context)
-
-    # Assert
-    assert result.facts["source"] == capture_artifact.wire
+    # Act / Assert
+    with pytest.raises(FleetError, match="No source capture"):
+        steps.build(context)
 
 
-def test_build_fails_clearly_when_there_is_nothing_to_build_from(tmp_path: Path, store: LocalArtifactStore) -> None:
+def test_build_fails_clearly_when_the_named_capture_is_missing(tmp_path: Path, store: LocalArtifactStore) -> None:
     # Arrange
-    context = _transform_context(tmp_path, store, {})
+    context = _transform_context(tmp_path, store, {"source": "captures/absent.tar.gz"})
 
     # Act / Assert
     with pytest.raises(ArtifactError):
@@ -170,8 +172,8 @@ def test_deploy_hands_the_build_to_the_device_pack(tmp_path: Path, store: LocalA
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
         }
     )
-    inner.responses = {**inner.responses, **{f"gzip -d /sdcard/fleetctl/{built.artifacts['build'].name}": ""}}
-    inner.responses = {**inner.responses, **{f"tar xf /sdcard/fleetctl/{built.artifacts['build'].name.removesuffix('.gz')} -C {ROOT}": ""}}
+    inner.responses = {**inner.responses, **{f"gzip -d /sdcard/fleetctl/{built.artifacts['build'].name} && echo {DONE}": DONE}}
+    inner.responses = {**inner.responses, **{f"tar xf /sdcard/fleetctl/{built.artifacts['build'].name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE}}
     transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
     context = _device_context(tmp_path, store, transport, {"build": built.artifacts["build"].wire}, "ws-deploy")
 
@@ -207,8 +209,8 @@ def test_the_app_pack_issues_no_tar_command(tmp_path: Path, store: LocalArtifact
     name = built.artifacts["build"].name
     inner = FakeTransport(
         responses={
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
             CLEAR_STAGING: "",
             f"mkdir -p {ROOT}": "",
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
@@ -353,8 +355,8 @@ def test_deploy_allows_a_build_with_no_recorded_profile(tmp_path: Path, store: L
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
         }
     )
     transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
@@ -415,8 +417,8 @@ def test_deploy_without_a_named_build_picks_one_for_this_device(tmp_path: Path, 
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
         }
     )
     transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
@@ -464,8 +466,8 @@ def _restoring_transport(ref: ArtifactRef) -> AuditingTransport:
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
         }
     )
     return AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
@@ -580,8 +582,8 @@ def test_deploy_allows_a_build_whose_architecture_the_device_covers(tmp_path: Pa
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
         }
     )
     transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
@@ -608,8 +610,8 @@ def test_deploy_gives_no_verdict_when_the_kodi_abi_is_unknown(tmp_path: Path, st
             f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
             f"ls -1 {ROOT}/media 2>/dev/null | wc -l": "1",
-            f"gzip -d /sdcard/fleetctl/{name}": "",
-            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT}": "",
+            f"gzip -d /sdcard/fleetctl/{name} && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/{name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
         }
     )
     transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
@@ -619,3 +621,60 @@ def test_deploy_gives_no_verdict_when_the_kodi_abi_is_unknown(tmp_path: Path, st
 
     # Assert
     assert built.artifacts["build"].wire in result.summary
+
+
+@pytest.mark.parametrize("entry", ["/sdcard/DCIM", "../other.app", "userdata/../../x", "", ".", "userdata//x", 7])
+def test_a_capture_exclusion_outside_the_profile_is_refused(entry: object) -> None:
+    """Every exclusion becomes an `rm -rf` on the live device, and joining an
+    absolute path drops the profile root it was joined to."""
+    # Act / Assert
+    with pytest.raises(FleetError, match="capture_exclude"):
+        steps.state_spec_for({"capture_exclude": [entry]})
+
+
+def test_a_capture_exclusion_inside_the_profile_is_honoured() -> None:
+    # Act / Assert
+    assert steps.state_spec_for({"capture_exclude": ["userdata/Thumbnails"]}).exclude == ("userdata/Thumbnails",)
+
+
+def test_capture_is_declared_destructive() -> None:
+    """It deletes caches from the live profile, so approval must see it."""
+    # Act / Assert
+    assert steps.CAPTURE.effect is Effect.DESTRUCTIVE
+
+
+def test_deploy_stops_kodi_before_replacing_its_profile(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """Kodi writes its in-memory settings back on exit, undoing the deploy."""
+    # Arrange
+    built = steps.build(_transform_context(tmp_path, store, {"source": capture_artifact.wire})).artifacts["build"]
+    order: list[str] = []
+
+    class _Apps(AndroidAppManager):
+        def stop(self, identifier: str) -> None:
+            order.append(f"stop {identifier}")
+
+    class _State(AndroidStateManager):
+        def restore(self, spec: AppStateSpec, archive: Path) -> None:
+            order.append("restore")
+
+    transport = AuditingTransport(FakeTransport(), ChainedAuditWriter(InMemoryAuditSink()))
+    context = _device_context(tmp_path, store, transport, {"build": built.wire}, "ws-stop", state=_State(transport, FIRE_OS))
+
+    # Act
+    steps.deploy(replace(context, apps=_Apps(transport, FIRE_OS)))
+
+    # Assert
+    assert order[:2] == ["stop org.xbmc.kodi", "restore"]
+
+
+def test_deploy_refuses_a_build_that_cannot_say_what_it_was_made_for(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    # Arrange
+    built = steps.build(_transform_context(tmp_path, store, {"source": capture_artifact.wire})).artifacts["build"]
+    next((tmp_path / "store" / "builds").glob("*.meta.json")).write_text("{trunc", encoding="utf-8")
+    inner = FakeTransport()
+    transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
+
+    # Act / Assert
+    with pytest.raises(FleetError, match="Could not read what"):
+        steps.deploy(_device_context(tmp_path, store, transport, {"build": built.wire, "profile": "gold"}, "ws-meta"))
+    assert not [call for call in inner.calls if call.kind == "put"]

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Sequence
 
 from fleetctl.core.effects import Effect
+from fleetctl.core.errors import CommandFailedError
 from fleetctl.core.transport.base import CommandRunner
 from fleetctl.packs.android.quirks import AndroidQuirks
 
 LOGGER = logging.getLogger(__name__)
+
+# `pm install-create` answers `Success: created install session [1149622195]`.
+_SESSION_ID = re.compile(r"\[(\d+)\]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +142,63 @@ def install_package(runner: CommandRunner, remote_apk: str) -> None:
     **RAISES:**
         `CommandFailedError`: If the install failed.  <br>
     """
-    runner.exec(f"pm install -r {shlex.quote(remote_apk)}", effect=Effect.DESTRUCTIVE)
+    run_pm(runner, f"install -r {shlex.quote(remote_apk)}")
+
+
+def install_split_package(runner: CommandRunner, remote_apks: Sequence[str], *, timeout_s: float | None = None) -> None:
+    """Install a base APK and its splits, already staged on the device, as one package.
+
+    Goes through an install session. `install-multiple` is a command of the
+    host `adb` client: the on-device `pm` answers "Unknown command", checked
+    on Fire OS 7 and 5.1.1, where create, write and abandon all work.
+
+    **PARAMETERS:**
+        `runner` (CommandRunner): Connection to the device.  <br>
+        `remote_apks` (Sequence[str]): Staged APK paths, base first.  <br>
+        `timeout_s` (float | None): Allowance for each session command. Defaults to the transport's own.  <br>
+
+    **RAISES:**
+        `CommandFailedError`: If any part of the session failed. Nothing is installed in that case.  <br>
+    """
+    created = run_pm(runner, "install-create -r", timeout_s=timeout_s)
+    match = _SESSION_ID.search(created)
+    if match is None:
+        raise CommandFailedError(f"pm install-create named no session: {created}", command="pm install-create -r")
+    session = match.group(1)
+    try:
+        for remote in remote_apks:
+            run_pm(runner, f"install-write {session} {shlex.quote(posixpath.basename(remote))} {shlex.quote(remote)}", timeout_s=timeout_s)
+        run_pm(runner, f"install-commit {session}", timeout_s=timeout_s)
+    except CommandFailedError:
+        runner.exec_ok(f"pm install-abandon {session}", effect=Effect.DESTRUCTIVE)
+        raise
+
+
+def run_pm(runner: CommandRunner, arguments: str, *, timeout_s: float | None = None) -> str:
+    """Run a `pm install*` command and require it to say `Success`.
+
+    `pm` reports failure on stdout and ADB returns no exit status. Checking
+    that the package is present afterwards is not enough on its own: a failed
+    upgrade leaves the old version in place, which reads as an install.
+
+    **PARAMETERS:**
+        `runner` (CommandRunner): Connection to the device.  <br>
+        `arguments` (str): Everything after ``pm``, already quoted.  <br>
+        `timeout_s` (float | None): Defaults to the transport's own.  <br>
+
+    **RETURNS:**
+        `str`: What `pm` printed.  <br>
+
+    **RAISES:**
+        `CommandFailedError`: If it did not report success.  <br>
+    """
+    command = f"pm {arguments}"
+    output = runner.exec(command, effect=Effect.DESTRUCTIVE, timeout_s=timeout_s)
+    lines = [line.strip() for line in output.splitlines()]
+    if not any(line.startswith("Success") for line in lines):
+        reason = next((line for line in lines if line.startswith(("Failure", "Error"))), output.strip()[-200:] or "no output")
+        raise CommandFailedError(f"pm {arguments.split()[0]} failed: {reason}", command=command)
+    return output
 
 
 def installed_version(runner: CommandRunner, package: str) -> str:

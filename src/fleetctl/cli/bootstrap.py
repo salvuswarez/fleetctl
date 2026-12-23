@@ -149,7 +149,7 @@ class Container:
             `auth_timeout_s` (float | None): How long a handshake may wait for the device to approve this key. ``None`` leaves each transport's own short default — right for a sweep, which must not stall on every stranger; a re-authorization passes a window long enough for someone to reach the screen. Defaults to ``None``.  <br>
 
         **RETURNS:**
-            `Callable[[str, str], Transport]`: Takes an address and a platform; raises `TransportError` if no transport can be opened.  <br>
+            `Callable[[str, str], Transport]`: Takes an address and a platform; raises `TransportError` if no transport can be opened, including `DeviceBusyError` when an operation holds the device.  <br>
         """
         settings = self.transport_settings()
         if auth_timeout_s is not None:
@@ -161,7 +161,11 @@ class Container:
                 if pack.platform != pack_platform or factory is None:
                     continue
                 candidate = Device(id="probe", type=pack.id, address=address)
-                return AuditingTransport(factory(candidate, settings), self.audit)
+                # Never waits: a scan that opened a second connection to a box
+                # mid-capture reset the capture, and one that queued behind it
+                # would stall the sweep for minutes. A busy device is skipped,
+                # which leaves its stored record as it is.
+                return self._exclusive(address, lambda: factory(candidate, settings), wait=False)
             raise TransportError(f"No installed pack provides a {pack_platform!r} transport", target=address)
 
         return _connect
@@ -190,14 +194,21 @@ class Container:
         if factory is None:
             raise FleetError(f"Device pack {device.type!r} provides no transport")
 
-        # Acquired before the factory runs: opening the connection is itself
-        # the contended act, so a lock taken afterwards would guard nothing.
-        target = device.address or device.id
+        return self._exclusive(device.address or device.id, lambda: factory(device, self.transport_settings(device)), wait=wait)
+
+    def _exclusive(self, target: str, connect: Callable[[], Transport], *, wait: bool) -> Transport:
+        """Open an audited transport while holding `target`'s lock, released when it closes.
+
+        **RAISES:**
+            `DeviceBusyError`: If `wait` is ``False`` and the device is in use.  <br>
+        """
+        # Acquired before connecting: opening the connection is itself the
+        # contended act, so a lock taken afterwards would guard nothing.
         lock = self.device_locks.for_target(target)
         if not lock.acquire(blocking=wait):
             raise DeviceBusyError(target)
         try:
-            inner = factory(device, self.transport_settings(device))
+            inner = connect()
         except BaseException:
             lock.release()
             raise
@@ -310,6 +321,10 @@ def build_container(
 
     observability = config.get("observability", {}) if isinstance(config.get("observability"), dict) else {}
     audit_dir = _under_home(observability.get("audit_dir"), home, "audit")
+
+    # Parsed here so a malformed rule stops the caller at startup, rather than
+    # on whichever step happens to consult the policy first.
+    load_policy(config)
 
     artifacts_config = config.get("artifacts", {}) if isinstance(config.get("artifacts"), dict) else {}
 

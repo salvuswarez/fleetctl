@@ -42,9 +42,9 @@ def _ok_responses(archive: str) -> dict[str, str]:
         f"gzip {plain} && echo {DONE}": DONE,
         f"tar czf {archive} -C /sdcard/Android/data/com.example.demo/files .demo && echo {DONE}": DONE,
         archive: "archive-bytes",
-        f"gzip -d {archive}": "",
-        f"tar xf {plain} -C {ROOT}": "",
-        f"tar xzf {archive} -C {ROOT}": "",
+        f"gzip -d {archive} && echo {DONE}": DONE,
+        f"tar xf {plain} -C {ROOT} && echo {DONE}": DONE,
+        f"tar xzf {archive} -C {ROOT} && echo {DONE}": DONE,
         f"mkdir -p {ROOT}": "",
         f"ls -1 {ROOT}/addons 2>/dev/null | wc -l": "1",
         f"ls -1 {ROOT}/userdata 2>/dev/null | wc -l": "1",
@@ -134,8 +134,8 @@ def test_restore_replaces_members_and_extracts_flat(tmp_path: Path) -> None:
     issued = transport.commands()
     assert f"rm -rf {ROOT}/addons" in issued
     assert f"rm -rf {ROOT}/userdata" in issued
-    assert "gzip -d /sdcard/fleetctl/build.tar.gz" in issued
-    assert f"tar xf /sdcard/fleetctl/build.tar -C {ROOT}" in issued
+    assert f"gzip -d /sdcard/fleetctl/build.tar.gz && echo {DONE}" in issued
+    assert f"tar xf /sdcard/fleetctl/build.tar -C {ROOT} && echo {DONE}" in issued
 
 
 def test_restore_refuses_when_the_device_lacks_headroom(tmp_path: Path) -> None:
@@ -324,7 +324,7 @@ def test_restore_removes_the_unpacked_tar_when_extraction_fails(tmp_path: Path) 
     archive = tmp_path / "build.tar.gz"
     archive.write_bytes(b"x" * 1024)
     responses = _ok_responses("/sdcard/fleetctl/build.tar.gz")
-    del responses[f"tar xf /sdcard/fleetctl/build.tar -C {ROOT}"]
+    del responses[f"tar xf /sdcard/fleetctl/build.tar -C {ROOT} && echo {DONE}"]
     transport = FakeTransport(responses=responses)
     manager = AndroidStateManager(transport, FIRE_OS)
 
@@ -359,3 +359,36 @@ def test_staging_is_cleared_before_free_space_is_measured(tmp_path: Path, archiv
     # Assert
     assert "free space" in str(caught.value)
     assert CLEAR_STAGING in transport.commands()
+
+
+def test_a_failed_decompression_leaves_the_old_profile_in_place(tmp_path: Path) -> None:
+    """`gzip` reports a full disk on stdout and ADB returns no exit status.
+    Unchecked, the restore went on to delete the only profile the device had."""
+    # Arrange
+    archive = tmp_path / "build.tar.gz"
+    archive.write_bytes(b"x" * 1024)
+    responses = _ok_responses("/sdcard/fleetctl/build.tar.gz")
+    responses[f"gzip -d /sdcard/fleetctl/build.tar.gz && echo {DONE}"] = "gzip: write: No space left on device"
+    transport = FakeTransport(responses=responses)
+
+    # Act
+    with pytest.raises(TransportError):
+        AndroidStateManager(transport, FIRE_OS).restore(SPEC, archive)
+
+    # Assert
+    assert not [command for command in transport.commands() if command.startswith(f"rm -rf {ROOT}")]
+
+
+@pytest.mark.parametrize("quirks", [FIRE_OS, STOCK], ids=["split-gzip", "single-step"])
+def test_an_extraction_cut_short_is_an_error(tmp_path: Path, quirks: AndroidQuirks) -> None:
+    # Arrange
+    archive = tmp_path / "build.tar.gz"
+    archive.write_bytes(b"x" * 1024)
+    responses = {
+        command: ("tar: write error: No space left on device" if command.startswith(("tar xf", "tar xzf")) else output)
+        for command, output in _ok_responses("/sdcard/fleetctl/build.tar.gz").items()
+    }
+
+    # Act / Assert
+    with pytest.raises(TransportError):
+        AndroidStateManager(FakeTransport(responses=responses), quirks).restore(SPEC, archive)

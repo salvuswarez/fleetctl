@@ -166,7 +166,13 @@ class AdbTransport:
             raise _handshake_error(self._address, exc, prompted=prompted, timeout_s=self._auth_timeout_s if prompted else _AUTH_TIMEOUT_S) from exc
         self._device = device
         if self._legacy_tools is not None:
-            self._prepare_toolset(self._legacy_tools)
+            try:
+                self._prepare_toolset(self._legacy_tools)
+            except Exception:
+                # The caller never receives this transport, so nobody else can
+                # close it, and the box that gets here serves one session.
+                self.close()
+                raise
 
     def _prepare_toolset(self, tools: LegacyTools) -> None:
         """Make sure a box without toybox has the pinned busybox, and route commands through it.

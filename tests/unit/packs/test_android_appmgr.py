@@ -87,7 +87,7 @@ def test_an_install_that_reports_nothing_but_installed_nothing_is_an_error(tmp_p
     transport = FakeTransport(responses={f"pm install -r {STAGED}": "Error: Can't open file", DUMPSYS: ""})
 
     # Act / Assert
-    with pytest.raises(TransportError, match="not present afterwards"):
+    with pytest.raises(TransportError, match="Can't open file"):
         AndroidAppManager(transport).install(apk, identifier="org.xbmc.kodi")
 
 
@@ -260,3 +260,15 @@ def test_the_shield_pack_exposes_its_transport_and_managers(tmp_path: Path) -> N
     assert pack.state_manager(transport).platform == "android"
     assert isinstance(pack.app_manager(transport), AppManager)
     assert pack.state_root(transport, state_spec()).endswith(".kodi")
+
+
+def test_a_failed_upgrade_is_an_error_even_though_the_old_version_is_still_there(tmp_path: Path) -> None:
+    """The package being present proves nothing here: it was there before."""
+    # Arrange
+    apk = tmp_path / "kodi.apk"
+    apk.write_bytes(b"apk")
+    transport = FakeTransport(responses={f"pm install -r {STAGED}": "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]", DUMPSYS: "  versionName=21.3\n"})
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="VERSION_DOWNGRADE"):
+        AndroidAppManager(transport).install(apk, identifier="org.xbmc.kodi")

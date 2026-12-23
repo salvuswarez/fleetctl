@@ -25,7 +25,9 @@ BUILDS = "builds"
 CAPTURE = StepSpec(
     id="kodi.capture",
     summary="Capture a device's live Kodi profile as a raw artifact.",
-    effect=Effect.MUTATING,
+    # Not a read, nor merely a change: caches are deleted from the live profile
+    # before it is archived.
+    effect=Effect.DESTRUCTIVE,
     requires=frozenset({Capability.EXEC, Capability.FILES, Capability.STATE}),
     scope="device",
 )
@@ -59,8 +61,11 @@ def capture(context: DeviceStepContext) -> StepResult:
 
     **RETURNS:**
         `StepResult`: Carries the published capture under the ``capture`` artifact role.  <br>
+
+    **RAISES:**
+        `FleetError`: If `capture_exclude` names anything outside the profile, or the archive is unusable.  <br>
     """
-    spec = state_spec(exclude=tuple(context.config.get("capture_exclude", state_spec().exclude)))
+    spec = state_spec_for(context.config)
     manager = context.state
 
     context.handle.log(f"Capturing {APP_ID} profile from {context.device.id}...")
@@ -90,10 +95,14 @@ def build(context: TransformStepContext) -> StepResult:
         `StepResult`: Carries the published build under the ``build`` artifact role.  <br>
 
     **RAISES:**
-        `FleetError`: If no source capture exists, or the archive has no recognizable profile.  <br>
+        `FleetError`: If no source capture was named, it does not exist, or the archive has no recognizable profile.  <br>
     """
     source = context.config.get("source")
-    ref = ArtifactRef.parse(source) if source else context.artifacts.latest(CAPTURES)
+    if not source:
+        # The composition root picks the default, because only it knows which
+        # device is the reference. The newest capture may be anyone's.
+        raise FleetError("No source capture was named to build from")
+    ref = ArtifactRef.parse(str(source))
     recipe = str(context.config.get("profile") or "")
 
     context.handle.log(f"Building from {ref.wire}" + (f" with the {recipe} profile..." if recipe else "..."))
@@ -165,6 +174,9 @@ def deploy(context: DeviceStepContext) -> StepResult:
 
     context.handle.check_cancelled()
     manager = context.state
+    # Kodi writes its in-memory settings back when it exits, and holds the old
+    # databases open: left running, it undoes the deploy.
+    context.apps.stop(state_spec().identifier_for(manager.platform))
     manager.restore(state_spec(), local)
 
     context.handle.log("Profile restored")
@@ -199,11 +211,13 @@ def _require_matching_profile(context: DeviceStepContext, ref: ArtifactRef, want
         `wanted` (str): The profile this device needs.  <br>
 
     **RAISES:**
-        `FleetError`: If the build was shaped with a different recipe. Unknown builds pass: `get` reports a missing artifact better than this can.  <br>
+        `FleetError`: If the build was shaped with a different recipe, or its metadata could not be read. Unknown builds pass: `get` reports a missing artifact better than this can.  <br>
     """
     info = next((item for item in context.artifacts.list(BUILDS) if item.ref.name == ref.name), None)
     if info is None:
         return
+    if info.meta_error:
+        raise FleetError(f"Could not read what {ref.wire} was built for, so it may not fit {context.device.id}: {info.meta_error}")
     built = _profile_of(info)
     if built != wanted:
         raise FleetError(f"{ref.wire} was built with the {built!r} profile but {context.device.id} needs {wanted!r}; build from a capture of this device first")
@@ -301,11 +315,15 @@ def _latest_for_profile(context: DeviceStepContext, wanted: str) -> ArtifactRef:
         `ArtifactRef`: The newest build whose profile matches.  <br>
 
     **RAISES:**
-        `FleetError`: If no build for this profile exists.  <br>
+        `FleetError`: If no build for this profile exists, or a build's metadata could not be read and so might be the one wanted.  <br>
     """
     skipped: list[str] = []
     # `list` is already newest-first.
-    for info in context.artifacts.list(BUILDS):
+    found = context.artifacts.list(BUILDS)
+    unreadable = next((info for info in found if info.meta_error), None)
+    if unreadable is not None:
+        raise FleetError(f"Could not read what {unreadable.ref.wire} was built for ({unreadable.meta_error}); try again, or name the build to deploy")
+    for info in found:
         built = _profile_of(info)
         if built != wanted:
             skipped.append(f"{info.ref.wire} ({built})")
@@ -378,5 +396,29 @@ def _verify_archive(path: Path) -> None:
 
 
 def state_spec_for(config: Mapping[str, Any]) -> AppStateSpec:
-    """RETURNS: AppStateSpec: Kodi's state spec, honouring any configured exclusions."""
-    return state_spec(exclude=tuple(config.get("capture_exclude", state_spec().exclude)))
+    """Kodi's state spec, honouring any configured exclusions.
+
+    Every exclusion is deleted from the live device and may come from a
+    caller's parameters, so each must stay inside the profile. Joining an
+    absolute path discards the profile root, and an empty one names the root.
+
+    **PARAMETERS:**
+        `config` (Mapping[str, Any]): Resolved step config. May supply `capture_exclude`.  <br>
+
+    **RETURNS:**
+        `AppStateSpec`: The spec to capture with.  <br>
+
+    **RAISES:**
+        `FleetError`: If `capture_exclude` is not a list of relative paths below the profile root.  <br>
+    """
+    configured = config.get("capture_exclude")
+    if configured is None:
+        return state_spec()
+    if not isinstance(configured, (list, tuple)):
+        raise FleetError(f"capture_exclude must be a list of paths, got {configured!r}")
+    for entry in configured:
+        parts = str(entry).split("/")
+        # An empty part covers the empty string, a leading slash and a doubled one.
+        if not isinstance(entry, str) or any(part.strip() in ("", ".", "..") for part in parts):
+            raise FleetError(f"capture_exclude entry {entry!r} must be a relative path inside the profile")
+    return state_spec(exclude=tuple(configured))

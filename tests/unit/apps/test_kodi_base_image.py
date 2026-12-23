@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any
 
@@ -237,3 +238,24 @@ def test_installing_without_a_published_base_says_what_to_run(tmp_path: Path, de
     with pytest.raises(FleetError) as caught:
         base_image.install_base(context)
     assert "fetch_base" in str(caught.value)
+
+
+@pytest.mark.parametrize("declared", ["300", None])
+def test_only_a_whole_download_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared: str | None) -> None:
+    """A mirror closing early reads exactly like the end of the file, so a
+    third of an APK was published as the fleet's base image."""
+
+    # Arrange
+    class _Response(io.BytesIO):
+        headers = {"Content-Length": declared} if declared else {}
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: _Response(b"x" * 100))
+    destination = tmp_path / "kodi.apk"
+
+    # Act / Assert
+    if declared:
+        with pytest.raises(FleetError, match="100 of 300 bytes"):
+            base_image._download("https://example.com/kodi.apk", destination)
+    else:
+        base_image._download("https://example.com/kodi.apk", destination)
+        assert destination.stat().st_size == 100

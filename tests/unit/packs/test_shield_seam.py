@@ -41,6 +41,7 @@ FIRETV_FACTS = {
 }
 
 KODI_ROOT = "/sdcard/Android/data/org.xbmc.kodi/files/.kodi"
+DONE = "__fleetctl_done__"
 CLEAR_STAGING = "rm -rf /sdcard/fleetctl && mkdir -p /sdcard/fleetctl"
 
 
@@ -209,9 +210,9 @@ def test_the_same_restore_produces_different_commands_per_quirk(tmp_path: Path) 
     def _responses() -> dict[str, str]:
         return {
             CLEAR_STAGING: "",
-            "gzip -d /sdcard/fleetctl/build.tar.gz": "",
-            "tar xf /sdcard/fleetctl/build.tar -C " + KODI_ROOT: "",
-            "tar xzf /sdcard/fleetctl/build.tar.gz -C " + KODI_ROOT: "",
+            f"gzip -d /sdcard/fleetctl/build.tar.gz && echo {DONE}": DONE,
+            f"tar xf /sdcard/fleetctl/build.tar -C {KODI_ROOT} && echo {DONE}": DONE,
+            f"tar xzf /sdcard/fleetctl/build.tar.gz -C {KODI_ROOT} && echo {DONE}": DONE,
             f"mkdir -p {KODI_ROOT}": "",
             f"ls -1 {KODI_ROOT}/addons 2>/dev/null | wc -l": "1",
             f"ls -1 {KODI_ROOT}/userdata 2>/dev/null | wc -l": "1",

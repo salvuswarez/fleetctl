@@ -90,6 +90,9 @@ def run_step(
     handle = registry.start(op_id, spec.id, target, params)
     with correlate(run_id=run_id, step_id=spec.id, op_id=op_id, actor=actor):
         try:
+            # The caller already holds the device, possibly after a long wait
+            # for it, during which someone may have changed their mind.
+            handle.check_cancelled()
             with workspace(staging_root, op_id, failures_root=failures_root) as staging:
                 result = body(handle, staging)
             handle.complete(result.summary, result.facts)
