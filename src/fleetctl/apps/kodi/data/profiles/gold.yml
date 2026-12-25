@@ -44,7 +44,6 @@ prune_addons:
     - plugin.video.youtube
     - pvr.iptvsimple
     - script.embuary.helper
-    - script.embuary.info
     - script.globalsearch
     - script.skinvariables
     - script.texturemaker
@@ -121,6 +120,15 @@ apply_settings:
       # The skin gates visibility on `!String.IsEmpty(...)`, so empty is off.
       homeswitcher.1108.toggle: ""
 
+      # The info dialog's second and third buttons were Trakt and Wikipedia.
+      # Neither works here: no Trakt account, and `script.wikipedia` is not
+      # installed. Empty would not remove them: the skin fills an empty slot
+      # with the same two again at start.
+      dialoginfo.movies.item02: "Plot"
+      dialoginfo.movies.item03: "FileInfo"
+      dialoginfo.others.item02: "Plot"
+      dialoginfo.others.item03: "FileInfo"
+
       # script.skinvariables only recompiles home-screen JSON into the skin's
       # rendered includes when this hash changes. Without invalidating it, new
       # hub JSON lands but the compiled includes stay stale even across a
@@ -139,11 +147,54 @@ apply_settings:
       # Trakt was never authenticated in this household, so every scrobble
       # failed silently on every playback.
       trakt_scrobbling: "false"
+      # Every device rebuilt the one shared library nightly, or at its next
+      # start: a Shield did it over SMB while an episode was playing. One
+      # device does it for the fleet; `shield.yml` turns it back on.
+      library_autoupdate: "false"
+      # Context menu: sync options need a Trakt or MDBList account, and the
+      # skin's own menu tray already has a related-lists button.
+      contextmenu_sync_options: "false"
+      contextmenu_related_lists: "false"
 
     addon_data/plugin.video.umbrella/settings.xml:
       # Was `Trakt` with no account authenticated, so every watched/progress
       # lookup failed. This restores the addon's own shipped default.
+      #
+      # `indicators` is only the label. `indicators.alt` is the provider the
+      # code reads (0 local, 1 Trakt), and while it stayed at 1 a Shield
+      # deployed with the label alone read "Trakt" again.
       indicators: "Local"
+      indicators.alt: "0"
+      scrobble: "Local"
+      scrobble.source: "0"
+      trakt.server.notifications: "false"
+      trakt.general.notifications: "false"
+
+      # Stop searching once 25 sources of this quality are found, instead of
+      # waiting for every scraper: the search was 9 to 11 of the 22 to 27
+      # seconds between pressing play and a picture (2026-12-25).
+      # 0 = 4K, 1 = 1080p, 2 = 720p, 3 = SD.
+      preemptive.termination.movie: "true"
+      preemptive.res.movie: "1"
+      preemptive.limit.movie: "25"
+      preemptive.termination.tv: "true"
+      preemptive.res.tv: "1"
+      preemptive.limit.tv: "25"
+
+      # Context menu entries nobody here can use: list managers for services
+      # with no account signed in, a second trailer entry, and a cache clear
+      # that "Rescrape Item" makes unnecessary. Source Select and Rescrape stay:
+      # they are the way to another source when the first one is bad.
+      context.umbrella.mdblistManager: "false"
+      context.umbrella.libMdblistManager: "false"
+      context.umbrella.customManager: "false"
+      context.umbrella.floppyManager: "false"
+      context.umbrella.scrobManager: "false"
+      context.umbrella.punchplayManager: "false"
+      context.umbrella.tmdbListManager: "false"
+      context.umbrella.tmdbWatchlist: "false"
+      context.umbrella.playTrailerSelect: "false"
+      context.umbrella.clearProviders: "false"
 
     guisettings.xml:
       # 2 = never check. Kodi's default is 0 (install automatically), and
@@ -152,6 +203,39 @@ apply_settings:
       # are meant to change only when a build is cut. `default="true"` is
       # cleared by the writer, or Kodi would discard this on load.
       general.addonupdates: "2"
+
+      # Named here because leaving them out does not leave them at a default:
+      # the capture's own values ride along. Gold said nothing, and sticks ran
+      # a 200MB cache and an unlimited GUI size (read live 2026-12-25).
+      #
+      # Megabytes, allocated once per playing stream in Kodi 21.3.
+      filecache.memorysize: "64"
+      # Android only. 9999 is "unlimited": on a 4K panel the menus are drawn
+      # at 3840x2160, four times the pixels. Video is not affected.
+      videoscreen.limitgui: "1080"
+
+    # The wizard's start-up clean-up was on, with everything but install zips
+    # switched off beneath it. `clearthumbs` drops artwork unseen for a week,
+    # which Kodi 21.3 never does itself. `clearcache` stays off on purpose: it
+    # empties `temp/`, where TMDbHelper keeps the artwork the menus reuse.
+    addon_data/plugin.program.thecrewiz/settings.xml:
+      autoclean: "true"
+      clearthumbs: "true"
+      clearpackages: "true"
+      clearcache: "false"
+      # 0 every start, 1 daily, 2 every three days, 3 weekly.
+      autocleanfeq: "1"
+      keeptrakt: "false"
+
+    # Seconds between connection checks, 60 being the most the addon allows. Its
+    # default is 10, and with this playlist unreachable from a device it retried
+    # at that rate for 44 minutes. The playlist itself is fine from elsewhere.
+    addon_data/pvr.iptvsimple/instance-settings-2.xml:
+      connectioncheckinterval: "60"
+
+    # Looks for a newer Kodi at start. fleetctl decides the Kodi version.
+    addon_data/service.xbmc.versioncheck/settings.xml:
+      versioncheck_enable: "false"
 
     addon_data/plugin.video.thecrew/settings.xml:
       trakt.scrobble: "false"
