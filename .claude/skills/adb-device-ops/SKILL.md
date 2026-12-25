@@ -121,8 +121,12 @@ set -o pipefail; { toybox nc -l -p 5599 || true; } | gzip -dc | tar xf - -C <roo
 - **Capture is verified on an AFTKA** (2026-12-25): 278MB in 22s, 11,775 members read end to end,
   `pipefail` honoured. Piping to a separate `gzip` does not truncate; only `tar -z` does.
 - **Restore is verified on an AFTKA** (2026-12-25): a 383MB build streamed and unpacked in 48s, the whole
-  deploy 57s. **Neither direction is verified on a Shield or an AFTS.** Look for
+  deploy 57s. On an AFTS the same build took 112s, the whole deploy 129s. **Neither direction is
+  verified on a Shield.** Look for
   "staging it instead" in the log: that is a stream failing and the old path taking over.
+- **Streaming a capture off an AFTS is slower than staging it**: 278s for 377MB against 235s for tar, gzip
+  and pull in turn (2026-12-25). Its `gzip` ignores `-1`: the output matched an unlevelled one byte for byte.
+  Untried: send the tar uncompressed, since the link moves 11MB/s, and compress on the host.
 - **The sender half-closes and waits.** toybox `nc` drops unread data once both ends are closed. For the
   same reason do not give *toybox* `nc` a `< /dev/null` on a restore; busybox `nc` needs it.
 - **No digest is taken of a stream**, so a restore compares the file count and the last file's size
