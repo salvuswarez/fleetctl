@@ -185,6 +185,56 @@ def test_deploy_hands_the_build_to_the_device_pack(tmp_path: Path, store: LocalA
     assert f"rm -rf {ROOT}/addons" in inner.commands()
 
 
+def _deployable(build: ArtifactRef) -> dict[str, str]:
+    """Every response a successful restore of `build` reads."""
+    return {
+        CLEAR_STAGING: "",
+        f"mkdir -p {ROOT}": "",
+        **{f"ls -1 {ROOT}/{member} 2>/dev/null | wc -l": "1" for member in ("addons", "userdata", "media")},
+        f"gzip -d /sdcard/fleetctl/{build.name} && echo {DONE}": DONE,
+        f"tar xf /sdcard/fleetctl/{build.name.removesuffix('.gz')} -C {ROOT} && echo {DONE}": DONE,
+    }
+
+
+def test_deploy_puts_the_devices_own_settings_back(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
+    """A deploy started on one device has no workflow step after it to do this."""
+    # Arrange
+    build = steps.build(_transform_context(tmp_path, store, {"source": capture_artifact.wire})).artifacts["build"]
+    remote = f"{ROOT}/userdata/addon_data/skin.example/settings.xml"
+    inner = FakeTransport(responses={**_deployable(build), remote: '<settings version="2"><setting id="quality" default="true">0</setting></settings>'})
+    transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
+    context = _device_context(tmp_path, store, transport, {"build": build.wire}, "ws-own")
+    own = {"kodi": {"settings": {"addon_data/skin.example/settings.xml": {"quality": "1"}}}}
+    context = replace(context, device=context.device.model_copy(update={"vars": own}))
+
+    # Act
+    result = steps.deploy(context)
+
+    # Assert
+    assert result.facts["device_changes"] == 1
+    assert (context.workspace / "userdata_addon_data_skin.example_settings.xml").read_text(encoding="utf-8").count('<setting id="quality">1</setting>') == 1
+    uploaded = next(i for i, call in enumerate(inner.calls) if (call.kind, call.argument) == ("put", remote))
+    unpacked = next(i for i, call in enumerate(inner.calls) if call.argument.startswith("tar xf"))
+    assert uploaded > unpacked
+
+
+@pytest.mark.parametrize("own", [{"settings": {"guisettings.xml": "1"}}, {"settings": ["guisettings.xml"]}, {"display": {"resolution_index": "18"}}])
+def test_deploy_refuses_malformed_device_settings_before_replacing_anything(
+    tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef, own: dict[str, object]
+) -> None:
+    # Arrange
+    build = steps.build(_transform_context(tmp_path, store, {"source": capture_artifact.wire})).artifacts["build"]
+    inner = FakeTransport(responses=_deployable(build))
+    transport = AuditingTransport(inner, ChainedAuditWriter(InMemoryAuditSink()))
+    context = _device_context(tmp_path, store, transport, {"build": build.wire}, "ws-malformed")
+    context = replace(context, device=context.device.model_copy(update={"vars": {"kodi": own}}))
+
+    # Act / Assert
+    with pytest.raises(FleetError):
+        steps.deploy(context)
+    assert not [command for command in inner.commands() if command.startswith(("rm -rf", "am force-stop"))]
+
+
 def test_deploy_refuses_a_raw_capture(tmp_path: Path, store: LocalArtifactStore, capture_artifact: ArtifactRef) -> None:
     """Deploy ships built profiles. A raw capture has had no transform run."""
     # Arrange

@@ -195,8 +195,8 @@ One of `ok`, `unauthorized`, or a handful of others a scan can set. Only a devic
 
 Per-device config, merged as the highest layer below CLI `--set` overrides (see `for_device` in `core/config/layering.py` and [`cli-reference.md`](cli-reference.md#run)). For the shipped `kodi` app pack:
 
-- **`vars.kodi.display`** — `resolution_index` and `overscan` (`left`/`top`/`right`/`bottom`), reapplied by `kodi.apply_device_config` after every deploy, since the shared build would otherwise overwrite a device's own calibration.
-- **`vars.kodi.settings`** — userdata-relative setting overrides, keyed by the XML file they land in (e.g. `guisettings.xml`), also reapplied by `kodi.apply_device_config`.
+- **`vars.kodi.display`** — `resolution_index` and `overscan` (`left`/`top`/`right`/`bottom`), reapplied at the end of every `kodi.deploy`, however it was started, and by `kodi.apply_device_config` on its own, since the shared build would otherwise overwrite a device's own calibration.
+- **`vars.kodi.settings`** — userdata-relative setting overrides, keyed by the XML file they land in (e.g. `guisettings.xml`), reapplied the same way. Malformed values refuse the deploy before anything on the device is replaced.
 
 A value here can be tried once without editing the file, via `--set kodi.display.resolution_index=18` on `fleetctl run` — see [`cli-reference.md`](cli-reference.md#run) for how dotted `--set` keys nest.
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import IO, Any, Mapping, cast
 
 from fleetctl.apps.kodi import abi
+from fleetctl.apps.kodi.device_config import apply_device_config, validate_device_config
 from fleetctl.apps.kodi.fingerprint import build_fingerprint
 from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE, PROFILE_MEMBERS, profile_paths, state_spec
 from fleetctl.core.artifacts.compression import GzipWriter, spare_cores
@@ -204,16 +205,20 @@ def _same_build(context: TransformStepContext, recipe: str, fingerprint: str) ->
 
 
 def deploy(context: DeviceStepContext) -> StepResult:
-    """Deploy a built profile to a device.
+    """Deploy a built profile to a device, then reapply that device's own settings.
+
+    One build serves the whole fleet, so restoring it overwrites whatever is
+    particular to this device. Reapplying belongs to the deploy itself: left to
+    a workflow's next step, a deploy started on its own silently lost it.
 
     **PARAMETERS:**
         `context` (DeviceStepContext): The device, its resolved state manager, and config.  <br>
 
     **RETURNS:**
-        `StepResult`: Names the build that was deployed.  <br>
+        `StepResult`: Names the build that was deployed, and counts the device's own settings put back.  <br>
 
     **RAISES:**
-        `FleetError`: If the named artifact is not a build, the build was shaped for different hardware, or no build for this device's profile exists.  <br>
+        `FleetError`: If the named artifact is not a build, the build was shaped for different hardware, no build for this device's profile exists, or the device's stored `vars.kodi` is malformed.  <br>
     """
     wanted = str(context.config.get("profile") or DEFAULT_PROFILE)
     named = context.config.get("build")
@@ -223,6 +228,7 @@ def deploy(context: DeviceStepContext) -> StepResult:
     else:
         ref = _latest_for_profile(context, wanted)
     _require_runnable(context, ref)
+    validate_device_config(context.device)
 
     context.handle.log(f"Deploying {ref.wire} to {context.device.id}...")
     local = context.artifacts.get(ref, context.workspace / ref.name)
@@ -235,7 +241,9 @@ def deploy(context: DeviceStepContext) -> StepResult:
     manager.restore(state_spec(), local)
 
     context.handle.log("Profile restored")
-    return StepResult(summary=f"Deployed {ref.wire} to {context.device.id}", facts={"build": ref.wire})
+
+    reapplied = apply_device_config(context)
+    return StepResult(summary=f"Deployed {ref.wire} to {context.device.id}", facts={"build": ref.wire, "device_changes": reapplied.facts["changes"]})
 
 
 def _profile_of(info: Any) -> str:
