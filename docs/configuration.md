@@ -66,6 +66,8 @@ artifacts:
 
 `!ref env:NAME` resolves against the process environment (see `.env` above) at load time — the value is wrapped in a `Secret` afterward and never appears in a log line, `repr()`, or diagnostic output. Drop the whole `smb:` block to store captures and builds under `~/.fleetctl/artifacts` instead; nothing else needs to change, since every step reads from `ArtifactStore` and doesn't know which backend it got.
 
+Captures and builds are also kept in `<home>/cache`, so a deploy right after a build does not download it again. New ones are uploaded to the share in the background: the step finishes once the file is on local disk, and an upload that fails is retried on the next capture or build, or after a restart. `artifacts.cache_mb` limits the cache (default `3072`, oldest dropped first); `0` turns it off, and every transfer then waits for the share.
+
 `root` is a path *inside* the share — the predecessor's real deployment points it at a nested `kodi-wan/ha_storage/backups`-style path, so a share used for other things is untouched outside that subtree.
 
 <div style="margin-top: 52px; margin-left: 10px; color: #7986cb; font-size: 10.5px; font-weight: 700; letter-spacing: 2px; line-height: 1;">&#9642; REFERENCE &middot; fleet.yml Field</div>

@@ -105,6 +105,28 @@ what left it behind.
   `No activities found to run` (exit 252). Verified on the AFTS 2026-12-06 for the Fire TV YouTube
   apps, Kodi and Prime Video, with the foreground activity unchanged.
 
+## Archives stream; staging is the fallback
+
+`AndroidStateManager` pipes a capture or restore straight between the host and `tar` when the pack's
+quirks set `stream_archives`, and falls back to staging (the sections above and below) on any failure.
+Staged, each phase waits for the last: an AFTS capture was `tar` 76s, `gzip` 125s, pull 34s.
+
+```sh
+# capture: the host reads until the gzip stream itself ends, which also checks its CRC
+set -o pipefail; tar cf - -C <parent> <dir> | gzip -1 | { toybox nc -l -p 5599 || true; } && echo <marker>
+# restore: into <root>.fleetctl-new, checked, then swapped in by rename
+set -o pipefail; { toybox nc -l -p 5599 || true; } | gzip -dc | tar xf - -C <root>.fleetctl-new && echo <marker>
+```
+
+- **Capture is verified on an AFTKA** (2026-12-25): 278MB in 22s, 11,775 members read end to end,
+  `pipefail` honoured. Piping to a separate `gzip` does not truncate; only `tar -z` does.
+- **Restore is not yet verified on hardware**, nor is either direction on a Shield or an AFTS. Look for
+  "staging it instead" in the log: that is a stream failing and the old path taking over.
+- **The sender half-closes and waits.** toybox `nc` drops unread data once both ends are closed. For the
+  same reason do not give *toybox* `nc` a `< /dev/null` on a restore; busybox `nc` needs it.
+- **No digest is taken of a stream**, so a restore compares the file count and the last file's size
+  with the archive, on top of gzip's own CRC. Never swap a tree in without that check.
+
 ## Archives: never `tar czf`
 
 toybox's `tar -z` on Fire OS **silently produces a truncated gzip stream**. `tar` reports exit code 0, and the archive is byte-identical on re-pull, so the corruption is baked in at creation — it is not a transfer problem.

@@ -56,6 +56,11 @@ split_gzip: true
 # academic.
 push_via_netcat: true
 
+# Pipe archives straight between the host and `tar`. NOT yet run on a Shield:
+# the evidence is a Fire TV's (see that pack). A stream is checked before it
+# replaces anything, and one that fails is redone by staging.
+stream_archives: true
+
 external_storage: /sdcard
 app_data_root: /sdcard/Android/data
 disk_headroom: 3.0

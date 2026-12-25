@@ -7,6 +7,8 @@ on-device path — so a vendor quirk cannot leak into `apps/`.
 
 from __future__ import annotations
 
+import io
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -392,3 +394,137 @@ def test_an_extraction_cut_short_is_an_error(tmp_path: Path, quirks: AndroidQuir
     # Act / Assert
     with pytest.raises(TransportError):
         AndroidStateManager(FakeTransport(responses=responses), quirks).restore(SPEC, archive)
+
+
+STREAMING = AndroidQuirks(split_gzip=True, stream_archives=True)
+STREAM_OUT = "tar cf - -C /sdcard/Android/data/com.example.demo/files .demo | gzip -1"
+NEW, OLD = f"{ROOT}.fleetctl-new", f"{ROOT}.fleetctl-old"
+STREAM_IN = f"gzip -dc | tar xf - -C {NEW}"
+CLEAR = f"rm -rf {NEW} {OLD}"
+
+
+def _swap(member: str) -> str:
+    live, new, old = f"{ROOT}/{member}", f"{NEW}/{member}", f"{OLD}/{member}"
+    return f"if [ -e {live} ]; then mv {live} {old}; fi && {{ mv {new} {live} || {{ mv {old} {live}; false; }}; }} && echo {DONE}"
+
+
+def _build(tmp_path: Path) -> Path:
+    archive = tmp_path / "build.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, content in {"addons/a.xml": b"<a/>", "userdata/b.xml": b"<bb/>"}.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            tar.addfile(member, io.BytesIO(content))
+    return archive
+
+
+def _streaming_responses() -> dict[str, str]:
+    return {
+        **_ok_responses("/sdcard/fleetctl/build.tar.gz"),
+        f"{CLEAR} && mkdir -p {NEW} {OLD} {ROOT}": "",
+        CLEAR: "",
+        STREAM_IN: "",
+        f"find {NEW} -type f | wc -l": "2",
+        f"stat -c %s {NEW}/userdata/b.xml": "5",
+        f"ls -1 {NEW}/addons 2>/dev/null | wc -l": "1",
+        f"ls -1 {NEW}/userdata 2>/dev/null | wc -l": "1",
+        _swap("addons"): DONE,
+        _swap("userdata"): DONE,
+    }
+
+
+def test_a_streamed_snapshot_stages_nothing_on_the_device(tmp_path: Path) -> None:
+    """Tar, gzip and pull took 76s, 125s and 34s in turn on a Fire TV; piped, they overlap."""
+    # Arrange
+    transport = FakeTransport(responses={**_ok_responses("/sdcard/fleetctl/capture.tar.gz"), STREAM_OUT: "streamed-bytes"})
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    result = manager.snapshot(SPEC, tmp_path / "capture.tar.gz")
+
+    # Assert
+    assert result.read_text() == "streamed-bytes"
+    assert f"rm -rf {ROOT}/userdata/Thumbnails" in transport.commands()
+    assert not [command for command in transport.commands() if command.startswith(("tar", "gzip"))]
+
+
+def test_a_snapshot_whose_stream_fails_is_staged_instead(tmp_path: Path) -> None:
+    # Arrange
+    transport = FakeTransport(responses=_ok_responses("/sdcard/fleetctl/capture.tar.gz"), failures={STREAM_OUT: "ended early"})
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    result = manager.snapshot(SPEC, tmp_path / "capture.tar.gz")
+
+    # Assert
+    assert result.read_text() == "archive-bytes"
+
+
+def test_a_streamed_restore_swaps_in_a_tree_it_has_checked(tmp_path: Path) -> None:
+    # Arrange
+    transport = FakeTransport(responses=_streaming_responses())
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    manager.restore(SPEC, _build(tmp_path))
+
+    # Assert
+    issued = [call.argument for call in transport.calls]
+    assert issued.index(STREAM_IN) < issued.index(f"find {NEW} -type f | wc -l") < issued.index(_swap("addons"))
+    assert _swap("userdata") in issued
+    assert issued[-1] == CLEAR
+    assert not [call for call in transport.calls if call.kind == "put"]
+    assert f"rm -rf {ROOT}/addons" not in issued
+
+
+@pytest.mark.parametrize(
+    ("command", "answer"),
+    [
+        pytest.param(f"find {NEW} -type f | wc -l", "1", id="a-file-is-missing"),
+        pytest.param(f"stat -c %s {NEW}/userdata/b.xml", "3", id="the-last-file-is-short"),
+    ],
+)
+def test_a_stream_that_lost_its_tail_never_replaces_the_live_state(command: str, answer: str, tmp_path: Path) -> None:
+    # Arrange
+    transport = FakeTransport(responses={**_streaming_responses(), command: answer})
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    manager.restore(SPEC, _build(tmp_path))
+
+    # Assert
+    issued = [call.argument for call in transport.calls]
+    assert _swap("addons") not in issued
+    assert f"tar xf /sdcard/fleetctl/build.tar -C {ROOT} && echo {DONE}" in issued
+
+
+def test_a_restore_without_room_beside_the_live_state_is_staged_instead(tmp_path: Path) -> None:
+    # Arrange
+    archive = _build(tmp_path)
+    transport = FakeTransport(responses=_streaming_responses(), free_space=archive.stat().st_size * 3)
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    manager.restore(SPEC, archive)
+
+    # Assert
+    kinds = [call.kind for call in transport.calls]
+    assert "write_archive" not in kinds
+    assert "put" in kinds
+
+
+def test_a_corrupt_build_is_refused_rather_than_sent_again(tmp_path: Path) -> None:
+    # Arrange
+    archive = _build(tmp_path)
+    archive.write_bytes(archive.read_bytes()[: archive.stat().st_size // 2])
+    # The recorded size is garbage once the end is missing, so allow any.
+    transport = FakeTransport(responses=_streaming_responses(), free_space=0)
+    manager = AndroidStateManager(transport, STREAMING)
+
+    # Act
+    with pytest.raises(FleetError, match="truncated or corrupt"):
+        manager.restore(SPEC, archive)
+
+    # Assert
+    assert not [call for call in transport.calls if call.kind == "put"]
+    assert _swap("addons") not in transport.commands()

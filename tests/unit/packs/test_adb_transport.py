@@ -7,6 +7,7 @@ that a dropped connection is never reported as an empty success.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import os
 from io import BytesIO
@@ -662,8 +663,11 @@ class _FakeStream:
 class _FakeListener:
     commands: list[str] = []
     shared: list[object] = []
+    says = "__fleetctl_streamed__"
 
     def __init__(self, address: str, keys: object, port: int, command: str, *, share: object = None) -> None:
+        self.output = _FakeListener.says
+        self.error: Exception | None = None
         _FakeListener.commands.append(command)
         _FakeListener.shared.append(share)
 
@@ -834,6 +838,9 @@ class _FakeSink:
         self.received = b""
         self.half_closed = False
 
+    def settimeout(self, value: float) -> None:
+        pass
+
     def sendall(self, data: bytes) -> None:
         self.received += data
 
@@ -898,3 +905,86 @@ def test_a_legacy_upload_sends_no_command_while_its_listener_holds_the_connectio
 
     # Assert
     assert not any("stat -c" in command for command in device.commands)
+
+
+_STREAM_OUT = "set -o pipefail; tar cf - x | gzip -1 | { toybox nc -l -p 5599 || true; } && echo __fleetctl_streamed__"
+
+
+def test_an_archive_streams_off_the_device_and_ends_where_its_gzip_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its size is unknown in advance, and not every `nc` hangs up when its input ends."""
+    # Arrange
+    packed = gzip.compress(b"profile" * 500_000)
+    transport = _transport(tmp_path, _StubDevice(), use_netcat=True)
+    stream = _FakeStream(packed)
+    _netcat(monkeypatch, transport, [stream])
+
+    # Act
+    received = transport.read_archive("tar cf - x | gzip -1", tmp_path / "c.tar.gz")
+
+    # Assert
+    assert received == len(packed)
+    assert (tmp_path / "c.tar.gz").read_bytes() == packed
+    assert _FakeListener.commands == [_STREAM_OUT]
+    assert stream.closed
+
+
+@pytest.mark.parametrize("damage", ["truncated", "corrupt"])
+def test_a_damaged_archive_stream_is_an_error(damage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Arrange
+    packed = bytearray(gzip.compress(bytes(range(256)) * 40))
+    if damage == "truncated":
+        del packed[-6:]
+    else:
+        packed[-6] ^= 0xFF
+    transport = _transport(tmp_path, _StubDevice(), use_netcat=True)
+    _netcat(monkeypatch, transport, [_FakeStream(bytes(packed))])
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="Archive stream"):
+        transport.read_archive("tar cf - x | gzip -1", tmp_path / "c.tar.gz")
+
+
+def test_a_whole_stream_from_a_failed_tar_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """gzip closes its stream properly even when the `tar` feeding it died."""
+    # Arrange
+    transport = _transport(tmp_path, _StubDevice(), use_netcat=True)
+    _netcat(monkeypatch, transport, [_FakeStream(gzip.compress(b"half a profile"))])
+    monkeypatch.setattr(_FakeListener, "says", "tar: x: Permission denied")
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="Permission denied"):
+        transport.read_archive("tar cf - x | gzip -1", tmp_path / "c.tar.gz")
+
+
+def test_an_archive_streams_into_a_command_and_half_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """toybox `nc` drops what it has not read once both ends are closed."""
+    # Arrange
+    payload = tmp_path / "build.tar.gz"
+    payload.write_bytes(b"0123456789")
+    transport = _transport(tmp_path, _StubDevice(), use_netcat=True)
+    sink = _FakeSink()
+    _netcat(monkeypatch, transport, [])
+    monkeypatch.setattr(transport, "_connect_to_listener", lambda: sink)
+
+    # Act
+    sent = transport.write_archive(payload, "gzip -dc | tar xf - -C /sdcard/x")
+
+    # Assert
+    assert sent == 10
+    assert sink.received == b"0123456789"
+    assert sink.half_closed
+    assert _FakeListener.commands == ["set -o pipefail; { toybox nc -l -p 5599 || true; } | gzip -dc | tar xf - -C /sdcard/x && echo __fleetctl_streamed__"]
+
+
+def test_a_streamed_unpack_that_fails_on_the_device_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Arrange
+    payload = tmp_path / "build.tar.gz"
+    payload.write_bytes(b"0123456789")
+    transport = _transport(tmp_path, _StubDevice(), use_netcat=True)
+    _netcat(monkeypatch, transport, [])
+    monkeypatch.setattr(transport, "_connect_to_listener", lambda: _FakeSink())
+    monkeypatch.setattr(_FakeListener, "says", "tar: write error: No space left on device")
+
+    # Act / Assert
+    with pytest.raises(TransportError, match="No space left"):
+        transport.write_archive(payload, "gzip -dc | tar xf - -C /sdcard/x")

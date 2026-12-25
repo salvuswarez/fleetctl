@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Callable
 
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import TransportError
-from fleetctl.core.transport.base import Transport
+from fleetctl.core.errors import TransportError, UnsupportedCapabilityError
+from fleetctl.core.transport.base import ArchiveStreaming, Transport
 
 LOGGER = logging.getLogger(__name__)
 
@@ -109,6 +109,19 @@ class ExclusiveTransport:
     def get(self, remote_path: str, local_path: Path) -> int:
         """RETURNS: int: Bytes read by the wrapped transport."""
         return self._inner.get(remote_path, local_path)
+
+    def read_archive(self, command: str, local_path: Path, *, effect: Effect = Effect.READ) -> int:
+        """RETURNS: int: Bytes the wrapped transport streamed off the device."""
+        return self._streaming().read_archive(command, local_path, effect=effect)
+
+    def write_archive(self, local_path: Path, command: str, *, effect: Effect = Effect.MUTATING) -> int:
+        """RETURNS: int: Bytes the wrapped transport streamed into `command`."""
+        return self._streaming().write_archive(local_path, command, effect=effect)
+
+    def _streaming(self) -> ArchiveStreaming:
+        if not isinstance(self._inner, ArchiveStreaming):
+            raise UnsupportedCapabilityError("archive streaming", target=self._inner.target)
+        return self._inner
 
     def free_bytes(self, remote_path: str) -> int:
         """RETURNS: int: Free bytes reported by the wrapped transport."""

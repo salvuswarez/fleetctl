@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Callable
 
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import TransportError
+from fleetctl.core.errors import TransportError, UnsupportedCapabilityError
 from fleetctl.core.observability.audit import AuditEvent, AuditKind, ChainedAuditWriter, Outcome
-from fleetctl.core.transport.base import Transport
+from fleetctl.core.transport.base import ArchiveStreaming, Transport
 
 
 class AuditingTransport:
@@ -79,6 +79,25 @@ class AuditingTransport:
             lambda: self._inner.get(remote_path, local_path),
             detail={"remote_path": remote_path, "local_path": str(local_path)},
         )
+
+    def read_archive(self, command: str, local_path: Path, *, effect: Effect = Effect.READ) -> int:
+        """Stream an archive off the device through the wrapped transport, recording the outcome."""
+        inner = self._streaming()
+        return self._record(
+            AuditKind.GET, command, effect, lambda: inner.read_archive(command, local_path, effect=effect), detail={"local_path": str(local_path)}
+        )
+
+    def write_archive(self, local_path: Path, command: str, *, effect: Effect = Effect.MUTATING) -> int:
+        """Stream an archive into a command through the wrapped transport, recording the outcome."""
+        inner = self._streaming()
+        return self._record(
+            AuditKind.PUT, command, effect, lambda: inner.write_archive(local_path, command, effect=effect), detail={"local_path": str(local_path)}
+        )
+
+    def _streaming(self) -> ArchiveStreaming:
+        if not isinstance(self._inner, ArchiveStreaming):
+            raise UnsupportedCapabilityError("archive streaming", target=self._inner.target)
+        return self._inner
 
     def free_bytes(self, remote_path: str) -> int:
         """RETURNS: int: Free bytes reported by the wrapped transport. Not audited — a read-only measurement."""

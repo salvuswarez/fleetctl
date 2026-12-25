@@ -19,7 +19,11 @@ from fleetctl.core.errors import ArtifactError
 
 LOGGER = logging.getLogger(__name__)
 
-_CHUNK = 65536
+# Each read or write is one blocking round trip. At 64KB a 350MB build came down
+# from the router at 1MB/s, about 60ms a request on a link with a 0.25ms ping,
+# so the wait is per request and fewer, larger ones should cut it. smbprotocol shrinks a request to what the server negotiated and has credits
+# for, so asking for more is safe against a small server.
+_CHUNK = 1024 * 1024
 
 # Without this, smbprotocol opens a file exclusively and a second reader gets
 # STATUS_SHARING_VIOLATION. Listing a kind reads every sidecar, and the panel
@@ -210,7 +214,7 @@ class SmbArtifactStore:
             # write is refused outright. Clearing it first is what makes the
             # second attempt possible at all.
             self._remove_quietly(staged, cache)
-            with open(local_path, "rb") as source, smbclient.open_file(staged, mode="wb", connection_cache=cache) as target:
+            with open(local_path, "rb") as source, smbclient.open_file(staged, mode="wb", buffering=_CHUNK, connection_cache=cache) as target:
                 shutil.copyfileobj(source, target, _CHUNK)
             with smbclient.open_file(self._path(ref.kind, ref.meta_name), mode="w", encoding="utf-8", connection_cache=cache) as sidecar:
                 sidecar.write(json.dumps(record, indent=2, default=str))
@@ -258,7 +262,10 @@ class SmbArtifactStore:
             offset = local_path.stat().st_size if local_path.exists() else 0
             if offset:
                 LOGGER.info("Resuming %s at %d of %d bytes", ref.wire, offset, expected)
-            with smbclient.open_file(remote, mode="rb", share_access=_SHARE_READ, connection_cache=cache) as source, open(local_path, "ab") as target:
+            with (
+                smbclient.open_file(remote, mode="rb", share_access=_SHARE_READ, buffering=_CHUNK, connection_cache=cache) as source,
+                open(local_path, "ab") as target,
+            ):
                 source.seek(offset)
                 shutil.copyfileobj(source, target, _CHUNK)
             landed = local_path.stat().st_size

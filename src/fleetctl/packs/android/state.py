@@ -5,12 +5,18 @@ from __future__ import annotations
 import logging
 import posixpath
 import shlex
+import tarfile
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from fleetctl.core.effects import Effect
 from fleetctl.core.errors import CommandFailedError, FleetError, TransportError
 from fleetctl.core.state import AppStateSpec
-from fleetctl.core.transport.base import Transport
+from fleetctl.core.transport.base import ArchiveStreaming, Transport
 from fleetctl.packs.android.quirks import AndroidQuirks
 
 LOGGER = logging.getLogger(__name__)
@@ -19,6 +25,12 @@ PLATFORM = "android"
 _DONE = "__fleetctl_done__"
 # Owned outright by fleetctl, so everything in it is disposable. See `_clear_staging`.
 _STAGING_DIR = "fleetctl"
+# Beside the state root, so moving a member between them is a rename.
+_INCOMING_SUFFIX = ".fleetctl-new"
+_OUTGOING_SUFFIX = ".fleetctl-old"
+# Room an unpacked tree needs over its archive's own size: small files round
+# up to whole blocks.
+_UNPACKED_OVERHEAD = 1.25
 
 
 class AndroidStateManager:
@@ -66,12 +78,15 @@ class AndroidStateManager:
             `TransportError`: If the archive could not be built or retrieved.  <br>
         """
         root = self.state_root(spec)
-        staged = posixpath.join(self._clear_staging(), destination.name)
-        plain = _plain(staged)
-
+        staging = self._clear_staging()
         for relative in spec.exclude:
             self._transport.exec_ok(f"rm -rf {shlex.quote(posixpath.join(root, relative))}", effect=Effect.DESTRUCTIVE)
 
+        if self._streamed("capture", lambda streaming: self._stream_out(streaming, root, destination)):
+            return destination
+
+        staged = posixpath.join(staging, destination.name)
+        plain = _plain(staged)
         parent, leaf = posixpath.split(root.rstrip("/"))
         timeout = self._transfer_timeout()
         # Split gzip holds the plain tar and its compressed copy at once.
@@ -97,7 +112,11 @@ class AndroidStateManager:
         """
         root = self.state_root(spec)
         size = archive.stat().st_size
-        staged = posixpath.join(self._clear_staging(), archive.name)
+        staging = self._clear_staging()
+        if self._streamed("restore", lambda streaming: self._stream_in(streaming, spec, root, archive)):
+            return
+
+        staged = posixpath.join(staging, archive.name)
         plain = _plain(staged)
         timeout = self._unpack_timeout(size)
 
@@ -123,6 +142,82 @@ class AndroidStateManager:
             self._discard(staged, plain)
 
         self._verify(root, spec)
+
+    def _streamed(self, what: str, attempt: Callable[[ArchiveStreaming], None]) -> bool:
+        """Try the streaming path where this device has one.
+
+        A failure is not final: streaming leaves the app's state as it found
+        it, or in a condition the staged path replaces outright.
+
+        **RETURNS:**
+            `bool`: Whether it worked. ``False`` means take the staged path.  <br>
+        """
+        if not self._quirks.stream_archives or not isinstance(self._transport, ArchiveStreaming):
+            return False
+        started = time.monotonic()
+        try:
+            attempt(self._transport)
+        except TransportError as exc:
+            LOGGER.warning("Streamed %s failed on %s, staging it instead: %s", what, self._transport.target, exc)
+            return False
+        LOGGER.info("Streamed %s on %s took %.0fs", what, self._transport.target, time.monotonic() - started)
+        return True
+
+    def _stream_out(self, streaming: ArchiveStreaming, root: str, destination: Path) -> None:
+        """Archive `root` straight to `destination`, using no space on the device."""
+        parent, leaf = posixpath.split(root.rstrip("/"))
+        # `gzip` as its own process: it is `tar -z` that truncates. Level 1
+        # because the device's CPU, not the network, is the slow part.
+        streaming.read_archive(f"tar cf - -C {shlex.quote(parent)} {shlex.quote(leaf)} | gzip -1", destination, effect=Effect.READ)
+
+    def _stream_in(self, streaming: ArchiveStreaming, spec: AppStateSpec, root: str, archive: Path) -> None:
+        """Unpack `archive` beside the live state as it arrives, check it, then swap it in.
+
+        The live state is untouched until the new tree is known to be whole.
+        """
+        incoming, outgoing = root + _INCOMING_SUFFIX, root + _OUTGOING_SUFFIX
+        clear = f"rm -rf {shlex.quote(incoming)} {shlex.quote(outgoing)}"
+        timeout = self._unpack_timeout(archive.stat().st_size)
+        self._transport.exec(
+            f"{clear} && mkdir -p {shlex.quote(incoming)} {shlex.quote(outgoing)} {shlex.quote(root)}", effect=Effect.DESTRUCTIVE, timeout_s=timeout
+        )
+        try:
+            needed = int(_unpacked_size(archive) * _UNPACKED_OVERHEAD)
+            free = self._transport.free_bytes(self._quirks.external_storage)
+            if free and free < needed:
+                raise TransportError(f"no room to unpack beside the live state: need ~{needed // (1024 * 1024)}MB", target=self._transport.target)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                # Read while the network is the bottleneck, so it costs no time.
+                expected = pool.submit(_contents_of, archive)
+                streaming.write_archive(archive, f"gzip -dc | tar xf - -C {shlex.quote(incoming)}", effect=Effect.MUTATING)
+                self._verify_arrived(incoming, expected.result())
+            self._verify(incoming, spec)
+            for member in spec.members:
+                self._swap(member, incoming=incoming, live=root, outgoing=outgoing)
+        finally:
+            self._transport.exec_ok(clear, effect=Effect.DESTRUCTIVE, timeout_s=timeout)
+
+    def _verify_arrived(self, root: str, expected: _Contents) -> None:
+        """Check an unpacked tree holds everything its archive did.
+
+        Stands in for the digest a staged upload gets. A stream can only lose
+        its tail, which takes the last files with it or cuts the last one short.
+        """
+        counted = self._transport.exec_ok(f"find {shlex.quote(root)} -type f | wc -l", effect=Effect.READ, timeout_s=self._transfer_timeout()).strip()
+        if counted != str(expected.files):
+            raise TransportError(f"{counted or 'no'} of {expected.files} files arrived", target=self._transport.target)
+        last = shlex.quote(posixpath.join(root, expected.last))
+        size = self._transport.exec_ok(f"stat -c %s {last}", effect=Effect.READ).strip()
+        if size != str(expected.last_size):
+            raise TransportError(f"The last file arrived as {size or 'no'} of {expected.last_size} bytes", target=self._transport.target)
+
+    def _swap(self, member: str, *, incoming: str, live: str, outgoing: str) -> None:
+        """Replace one live member with its new copy, putting the old one back if that fails."""
+        new, current, old = (shlex.quote(posixpath.join(base, member)) for base in (incoming, live, outgoing))
+        self._run_checked(
+            f"if [ -e {current} ]; then mv {current} {old}; fi && {{ mv {new} {current} || {{ mv {old} {current}; false; }}; }}",
+            self._transfer_timeout(),
+        )
 
     def _verify(self, root: str, spec: AppStateSpec) -> None:
         """Fail loudly if extraction left the state unusable.
@@ -198,6 +293,49 @@ class AndroidStateManager:
 
     def _transfer_timeout(self) -> float:
         return 180.0
+
+
+@dataclass(frozen=True, slots=True)
+class _Contents:
+    """What an archive should leave on disk.
+
+    **PARAMETERS:**
+        `files` (int): Distinct regular files. Case-insensitively, as ``/sdcard`` is.  <br>
+        `last` (str): The last regular file's path.  <br>
+        `last_size` (int): Its size.  <br>
+    """
+
+    files: int
+    last: str
+    last_size: int
+
+
+def _contents_of(archive: Path) -> _Contents:
+    """Read what `archive` holds.
+
+    **RAISES:**
+        `FleetError`: If it is unreadable or holds no files. Not a `TransportError`: sending it another way would not help.  <br>
+    """
+    names: set[str] = set()
+    last, last_size = "", 0
+    try:
+        with tarfile.open(archive, "r:gz") as members:
+            for member in members:
+                if member.isreg():
+                    last, last_size = posixpath.normpath(member.name), member.size
+                    names.add(last.casefold())
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
+        raise FleetError(f"{archive.name} is truncated or corrupt: {exc}") from exc
+    if not names:
+        raise FleetError(f"{archive.name} holds no files")
+    return _Contents(files=len(names), last=last, last_size=last_size)
+
+
+def _unpacked_size(archive: Path) -> int:
+    """RETURNS: int: The size a gzip file records for its contents, in its last four bytes. Wraps at 4GB."""
+    with open(archive, "rb") as handle:
+        handle.seek(-4, 2)
+        return int.from_bytes(handle.read(4), "little")
 
 
 def _plain(archive_path: str) -> str:

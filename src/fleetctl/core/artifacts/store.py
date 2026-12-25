@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -93,10 +94,12 @@ class LocalArtifactStore:
 
     **PARAMETERS:**
         `root` (Path): Directory holding one subdirectory per `kind`.  <br>
+        `link` (bool): Hard-link files in and out rather than copying them, where the filesystem allows it. Only for callers that never modify a file they stored or retrieved: both names are one file. Defaults to ``False``.  <br>
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, link: bool = False) -> None:
         self._root = root
+        self._link = link
 
     def _path(self, ref: ArtifactRef) -> Path:
         return self._root / ref.kind / ref.name
@@ -123,7 +126,7 @@ class LocalArtifactStore:
         created_at = datetime.now(timezone.utc).isoformat()
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(local_path, staged)
+            self._place(local_path, staged)
             record = {"created_at": created_at, "size": staged.stat().st_size, **(meta or {})}
             self._meta_path(ref).write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
             staged.replace(destination)
@@ -146,8 +149,21 @@ class LocalArtifactStore:
         if not source.is_file():
             raise ArtifactError(f"No such artifact: {ref.wire}", ref=ref.wire)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, local_path)
+        try:
+            self._place(source, local_path)
+        except OSError as exc:
+            raise ArtifactError(f"Could not retrieve {ref.wire}: {exc}", ref=ref.wire) from exc
         return local_path
+
+    def _place(self, source: Path, destination: Path) -> None:
+        """Link or copy `source` to `destination`."""
+        if self._link:
+            # Copying onto an existing link would rewrite the file behind its other name.
+            destination.unlink(missing_ok=True)
+            with suppress(OSError):
+                os.link(source, destination)
+                return
+        shutil.copy2(source, destination)
 
     def list(self, kind: str) -> list[ArtifactInfo]:
         """List everything under `kind`, newest first.

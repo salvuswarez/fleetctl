@@ -12,10 +12,12 @@ from typing import Any
 
 import pytest
 
+from fleetctl.core.artifacts.cache import CachingArtifactStore
+from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.smb import SmbArtifactStore, SmbSettings, _is_missing, _is_transient
 from fleetctl.core.artifacts.store import ArtifactStore, LocalArtifactStore
 from fleetctl.core.config.secrets import Secret
-from fleetctl.core.errors import ArtifactError
+from fleetctl.core.errors import ArtifactError, FleetError
 
 
 def test_the_smb_store_satisfies_the_protocol() -> None:
@@ -139,7 +141,23 @@ def test_a_complete_smb_block_selects_the_share(tmp_path: Path) -> None:
     store = _store({"smb": {"host": "h", "share": "s", "user": "u", "password": "p"}}, tmp_path)
 
     # Assert
+    assert isinstance(store, CachingArtifactStore)
+    assert isinstance(store._inner, SmbArtifactStore)
+
+
+def test_a_cache_size_of_zero_reads_the_share_directly(tmp_path: Path) -> None:
+    # Act
+    store = _store({"smb": {"host": "h", "share": "s", "user": "u", "password": "p"}, "cache_mb": 0}, tmp_path)
+
+    # Assert
     assert isinstance(store, SmbArtifactStore)
+
+
+@pytest.mark.parametrize("configured", [-1, "big", 1.5, True])
+def test_a_malformed_cache_size_is_refused(configured: Any, tmp_path: Path) -> None:
+    # Act / Assert
+    with pytest.raises(FleetError, match="cache_mb"):
+        _store({"smb": {"host": "h", "share": "s", "user": "u", "password": "p"}, "cache_mb": configured}, tmp_path)
 
 
 def test_an_incomplete_smb_block_falls_back_rather_than_failing(tmp_path: Path) -> None:
@@ -184,6 +202,7 @@ class _FakeSmb:
         self.global_resets = 0
         self.files: dict[str, bytes] = {}
         self.opens: list[tuple[str, str, str | None]] = []
+        self.payload_buffers: list[int | None] = []
         self.renames: list[tuple[str, str]] = []
         self.dirs: set[str] = set()
         self.fail_times = fail_times
@@ -245,6 +264,8 @@ class _FakeSmb:
         # file exclusively is what produced STATUS_SHARING_VIOLATION on a real
         # share whenever two listings overlapped.
         self.opens.append((path, mode, share_access))
+        if "b" in mode:
+            self.payload_buffers.append(kwargs.get("buffering"))
         return _FakeFile(self, path, mode)
 
 
@@ -501,6 +522,21 @@ def test_reads_permit_other_readers(smb: _FakeSmb, tmp_path: Path) -> None:
     reads = [entry for entry in smb.opens if "r" in entry[1]]
     assert reads, "expected the listing to read a sidecar"
     assert all(share == "r" for _, _, share in reads)
+
+
+def test_transfers_ask_for_large_requests(smb: _FakeSmb, tmp_path: Path) -> None:
+    """Each request is a blocking round trip, and 64KB ones moved 1MB/s."""
+    # Arrange
+    store = _configured()
+    source = tmp_path / "in.tar.gz"
+    source.write_bytes(b"payload")
+
+    # Act
+    store.put(source, ArtifactRef(kind="builds", name="b.tar.gz"))
+    store.get(ArtifactRef(kind="builds", name="b.tar.gz"), tmp_path / "out.tar.gz")
+
+    # Assert
+    assert smb.payload_buffers == [1024 * 1024, 1024 * 1024]
 
 
 def test_writes_stay_exclusive(smb: _FakeSmb, tmp_path: Path) -> None:

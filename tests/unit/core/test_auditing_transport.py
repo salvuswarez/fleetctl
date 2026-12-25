@@ -9,13 +9,15 @@ succeed?" without reaching inside anything.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import CommandFailedError
+from fleetctl.core.errors import CommandFailedError, UnsupportedCapabilityError
 from fleetctl.core.observability.audit import AuditKind, ChainedAuditWriter, InMemoryAuditSink, Outcome, verify_chain
 from fleetctl.core.transport.auditing import AuditingTransport
+from fleetctl.core.transport.exclusion import ExclusiveTransport
 from fleetctl.core.transport.fake import FakeTransport
 
 
@@ -177,3 +179,36 @@ def test_reachability_and_free_space_are_passed_through_unaudited(sink: InMemory
     assert online is True
     assert free == 4096
     assert sink.read_all() == []
+
+
+def test_a_streamed_restore_is_recorded_and_a_streamed_capture_is_not(sink: InMemoryAuditSink, tmp_path: Path) -> None:
+    """A capture only reads, like any other pull."""
+    # Arrange
+    transport = _wrap(FakeTransport(responses={"tar cf - x | gzip -1": "bytes", "gzip -dc | tar xf -": ""}), sink)
+
+    # Act
+    transport.read_archive("tar cf - x | gzip -1", tmp_path / "c.tar.gz")
+    transport.write_archive(tmp_path / "c.tar.gz", "gzip -dc | tar xf -")
+
+    # Assert
+    recorded = sink.read_all()
+    assert [(event.kind, event.action, event.outcome) for event in recorded] == [(AuditKind.PUT, "gzip -dc | tar xf -", Outcome.OK)]
+
+
+@pytest.mark.parametrize(
+    "wrap", [lambda inner, sink: _wrap(inner, sink), lambda inner, sink: ExclusiveTransport(inner, lambda: None)], ids=["auditing", "exclusive"]
+)
+def test_streaming_over_a_transport_without_it_is_a_transport_error(wrap: Any, sink: InMemoryAuditSink, tmp_path: Path) -> None:
+    """The wrappers always have the method, so only the call can say the device does not."""
+
+    # Arrange
+    class _NoStreaming:
+        target = "192.168.1.50"
+
+    transport = wrap(_NoStreaming(), sink)
+
+    # Act / Assert
+    with pytest.raises(UnsupportedCapabilityError):
+        transport.read_archive("tar cf - x | gzip -1", tmp_path / "c.tar.gz")
+    with pytest.raises(UnsupportedCapabilityError):
+        transport.write_archive(tmp_path / "c.tar.gz", "gzip -dc | tar xf -")
