@@ -7,6 +7,7 @@ leak.
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,9 @@ from fleetctl.core.artifacts.smb import SmbArtifactStore, SmbSettings, _is_missi
 from fleetctl.core.artifacts.store import ArtifactStore, LocalArtifactStore
 from fleetctl.core.config.secrets import Secret
 from fleetctl.core.errors import ArtifactError, FleetError
+
+# The most one request carries on SMB 2.0.2.
+_BLOCK = 65536
 
 
 def test_the_smb_store_satisfies_the_protocol() -> None:
@@ -193,7 +197,6 @@ class _FakeSmb:
         # Byte counts at which successive reads die mid-transfer, as the
         # router-hosted share did on 2026-10-22: "SMB socket was closed".
         self.drop_reads_after = list(drop_reads_after or [])
-        self.seeks: list[int] = []
         # Which connection cache each call and each reset used, by identity.
         # smbclient's real reset with no cache closes every pooled connection
         # in the process; `global_resets` counts those.
@@ -202,7 +205,14 @@ class _FakeSmb:
         self.global_resets = 0
         self.files: dict[str, bytes] = {}
         self.opens: list[tuple[str, str, str | None]] = []
-        self.payload_buffers: list[int | None] = []
+        # Download behaviour: credits a fresh connection holds and most the server
+        # will ever grant, how much of each read it answers, and read errors.
+        self.credits = 1
+        self.credit_limit = 128
+        self.short_reads = False
+        self.overloads = 0
+        self.most_in_flight: list[int] = []
+        self.reads: list[tuple[int, int]] = []
         self.renames: list[tuple[str, str]] = []
         self.dirs: set[str] = set()
         self.fail_times = fail_times
@@ -264,8 +274,6 @@ class _FakeSmb:
         # file exclusively is what produced STATUS_SHARING_VIOLATION on a real
         # share whenever two listings overlapped.
         self.opens.append((path, mode, share_access))
-        if "b" in mode:
-            self.payload_buffers.append(kwargs.get("buffering"))
         return _FakeFile(self, path, mode)
 
 
@@ -279,6 +287,7 @@ class _FakeFile:
             self.data = smb.files[path]
             self.served = 0
             self.drop_after = smb.drop_reads_after.pop(0) if smb.drop_reads_after else None
+            self.fd = _FakeOpen(smb, self.data, self.drop_after)
 
     def __enter__(self) -> Any:
         return self
@@ -286,11 +295,6 @@ class _FakeFile:
     def __exit__(self, *exc: object) -> None:
         if "w" in self.mode:
             self.smb.files[self.path] = bytes(self.buffer)
-
-    def seek(self, offset: int, whence: int = 0) -> int:
-        self.smb.seeks.append(offset)
-        self.data = self.smb.files[self.path][offset:]
-        return offset
 
     def read(self, size: int = -1) -> Any:
         if self.drop_after is not None and self.served >= self.drop_after:
@@ -304,6 +308,57 @@ class _FakeFile:
     def write(self, chunk: Any) -> int:
         self.buffer.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
         return len(chunk)
+
+
+class _FakeOpen:
+    """The `smbprotocol` half of an open file: reads sent now and collected later, each costing a credit."""
+
+    max_read_size = 65536
+    session_id = tree_connect_id = 1
+
+    def __init__(self, smb: _FakeSmb, data: bytes, drop_after: int | None) -> None:
+        self.smb, self.data, self.drop_after = smb, data, drop_after
+        self.connection = self.tree_connect = self.session = self
+        self.sequence_window = {"low": 0, "high": smb.credits}
+        self.outstanding = 0
+        smb.most_in_flight.append(0)
+
+    def read(self, offset: int, length: int, send: bool = True) -> Any:
+        self.smb.reads.append((offset, length))
+        if send:
+            return self._answer(offset, length)
+        return (offset, length), self._collect
+
+    def send(self, message: tuple[int, int], sid: int, tid: int, credit_request: int) -> tuple[int, int, int]:
+        assert self.sequence_window["low"] < self.sequence_window["high"], "sent a request without a credit"
+        assert credit_request >= 1, "a request that asks for nothing starves the connection"
+        self.sequence_window["low"] += 1
+        self.outstanding += 1
+        self.smb.most_in_flight[-1] = max(self.smb.most_in_flight[-1], self.outstanding)
+        return (*message, credit_request)
+
+    def _collect(self, sent: tuple[int, int, int]) -> bytes:
+        offset, length, wanted = sent
+        self.outstanding -= 1
+        held = self.sequence_window["high"] - self.sequence_window["low"] + self.outstanding
+        self.sequence_window["high"] += min(wanted, self.smb.credit_limit - held)
+        return self._answer(offset, length)
+
+    def _answer(self, offset: int, length: int) -> bytes:
+        if self.smb.overloads:
+            self.smb.overloads -= 1
+            raise _SmbResponse(0xC000009A)
+        if self.drop_after is not None and offset + length > self.drop_after:
+            raise _SocketClosed("SMB socket was closed, cannot send or receive any more data")
+        return self.data[offset : offset + (max(1, length // 2) if self.smb.short_reads else length)]
+
+
+class _SmbResponse(Exception):
+    """An error straight from `smbprotocol`, which names its code `status` where `smbclient` says `ntstatus`."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"status {status:#x}")
+        self.status = status
 
 
 @pytest.fixture
@@ -524,19 +579,65 @@ def test_reads_permit_other_readers(smb: _FakeSmb, tmp_path: Path) -> None:
     assert all(share == "r" for _, _, share in reads)
 
 
-def test_transfers_ask_for_large_requests(smb: _FakeSmb, tmp_path: Path) -> None:
-    """Each request is a blocking round trip, and 64KB ones moved 1MB/s."""
+@pytest.mark.parametrize("granted", [1, 3, 128])
+def test_a_download_overlaps_its_requests_within_the_credits_granted(smb: _FakeSmb, tmp_path: Path, granted: int) -> None:
+    """One 64KB request at a time took 6.5 minutes for a 377MB capture, nearly all of it waiting. The fake refuses a request sent without a credit."""
     # Arrange
-    store = _configured()
-    source = tmp_path / "in.tar.gz"
-    source.write_bytes(b"payload")
+    ref, original = _seeded(smb, tmp_path, 40 * _BLOCK + 256)
+    smb.credit_limit = granted
 
     # Act
-    store.put(source, ArtifactRef(kind="builds", name="b.tar.gz"))
-    store.get(ArtifactRef(kind="builds", name="b.tar.gz"), tmp_path / "out.tar.gz")
+    restored = _configured().get(ref, tmp_path / "out.tar.gz")
 
     # Assert
-    assert smb.payload_buffers == [1024 * 1024, 1024 * 1024]
+    assert restored.read_bytes() == original
+    assert smb.most_in_flight == [min(granted, 16)]
+
+
+def test_a_read_answered_short_is_completed_in_place(smb: _FakeSmb, tmp_path: Path) -> None:
+    """The requests after it are already on their way, so the gap has to be filled before their data is written."""
+    # Arrange
+    ref, original = _seeded(smb, tmp_path, 5 * _BLOCK)
+    smb.short_reads = True
+
+    # Act
+    restored = _configured().get(ref, tmp_path / "out.tar.gz")
+
+    # Assert
+    assert restored.read_bytes() == original
+
+
+def test_an_overloaded_server_is_asked_for_one_block_at_a_time(smb: _FakeSmb, tmp_path: Path) -> None:
+    """The router's small SMB stack runs out of resources under load. Slow beats failed."""
+    # Arrange
+    ref, original = _seeded(smb, tmp_path, 40 * _BLOCK)
+    smb.overloads = 1
+
+    # Act
+    restored = _configured().get(ref, tmp_path / "out.tar.gz")
+
+    # Assert
+    assert restored.read_bytes() == original
+    assert smb.most_in_flight[-1] == 1
+
+
+def test_an_empty_artifact_downloads_as_an_empty_file(smb: _FakeSmb, tmp_path: Path) -> None:
+    # Arrange
+    ref, _ = _seeded(smb, tmp_path, 0)
+
+    # Act / Assert
+    assert _configured().get(ref, tmp_path / "out.tar.gz").read_bytes() == b""
+
+
+@pytest.mark.parametrize(("status", "transient"), [(0xC0000203, True), (0xC0000034, False)])
+def test_errors_straight_from_smbprotocol_are_classified_too(status: int, transient: bool) -> None:
+    """Reads bypass `smbclient`, so their errors carry `status` rather than `ntstatus`."""
+    # Arrange
+    error = _SmbResponse(status)
+
+    # Act / Assert
+    assert _is_transient(error) is transient
+    assert _is_missing(error) is not transient
 
 
 def test_writes_stay_exclusive(smb: _FakeSmb, tmp_path: Path) -> None:
@@ -652,7 +753,7 @@ def _seeded(smb: _FakeSmb, tmp_path: Path, size: int) -> Any:
     from fleetctl.core.artifacts.ref import ArtifactRef
 
     payload = tmp_path / "build.tar.gz"
-    payload.write_bytes(bytes(range(256)) * (size // 256))
+    payload.write_bytes(random.Random(size).randbytes(size))
     ref = ArtifactRef(kind="builds", name="build.tar.gz")
     _configured().put(payload, ref)
     return ref, payload.read_bytes()
@@ -661,9 +762,10 @@ def _seeded(smb: _FakeSmb, tmp_path: Path, size: int) -> Any:
 def test_a_download_that_drops_resumes_where_it_stopped(smb: _FakeSmb, tmp_path: Path) -> None:
     """Two deploys lost the session 70 and 100 seconds into a 250MB build, and each retry began again at byte zero."""
     # Arrange
-    ref, original = _seeded(smb, tmp_path, 4096)
+    ref, original = _seeded(smb, tmp_path, 10 * _BLOCK)
     smb.resets = 0
-    smb.drop_reads_after = [1536]
+    smb.reads.clear()
+    smb.drop_reads_after = [3 * _BLOCK]
 
     # Act
     restored = _configured().get(ref, tmp_path / "out.tar.gz")
@@ -672,7 +774,9 @@ def test_a_download_that_drops_resumes_where_it_stopped(smb: _FakeSmb, tmp_path:
     assert restored.read_bytes() == original
     # One reconnect after the drop, then the transfer closing its own connection.
     assert smb.resets == 2
-    assert smb.seeks == [0, 1536]
+    # Nothing that landed is asked for a second time by the retry.
+    assert smb.reads.count((0, _BLOCK)) == 1
+    assert smb.reads[-7:] == [(index * _BLOCK, _BLOCK) for index in range(3, 10)]
 
 
 def test_a_stale_partial_file_from_an_earlier_run_is_not_resumed(smb: _FakeSmb, tmp_path: Path) -> None:
@@ -687,14 +791,14 @@ def test_a_stale_partial_file_from_an_earlier_run_is_not_resumed(smb: _FakeSmb, 
 
     # Assert
     assert target.read_bytes() == original
-    assert smb.seeks == [0]
+    assert smb.reads == [(0, 1024)]
 
 
 def test_a_dropped_download_is_not_reported_as_a_missing_artifact(smb: _FakeSmb, tmp_path: Path) -> None:
     """ "No such artifact" sent the reader looking for a deleted build that was sitting on the share."""
     # Arrange
-    ref, _ = _seeded(smb, tmp_path, 4096)
-    smb.drop_reads_after = [1024, 2048]
+    ref, _ = _seeded(smb, tmp_path, 10 * _BLOCK)
+    smb.drop_reads_after = [_BLOCK, 3 * _BLOCK]
 
     # Act
     with pytest.raises(ArtifactError) as caught:
@@ -703,8 +807,8 @@ def test_a_dropped_download_is_not_reported_as_a_missing_artifact(smb: _FakeSmb,
     # Assert
     message = str(caught.value)
     assert "No such artifact" not in message
-    # 1024 on the first attempt, then 2048 more on the resumed second.
-    assert "failed after 3072 bytes" in message
+    # One block on the first attempt, then two more on the resumed second.
+    assert f"failed after {3 * _BLOCK} bytes" in message
     assert "SMB socket was closed" in message
 
 

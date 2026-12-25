@@ -18,7 +18,8 @@ push_via_netcat: true
 #
 # Capture VERIFIED on an AFTKA 2026-12-25: a 278MB profile in 22s, 11,775
 # members read end to end, against about four minutes staged.
-# Restore, and either direction on an AFTS, NOT yet run on hardware. On here
+# Restore VERIFIED on an AFTKA the same day: a 383MB build in 48s, no fallback.
+# Either direction on an AFTS NOT yet run on hardware. On here
 # regardless because a stream is checked before it replaces anything, and one
 # that fails is redone by staging, which costs time and nothing else.
 stream_archives: true

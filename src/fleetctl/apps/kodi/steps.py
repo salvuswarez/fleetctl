@@ -6,10 +6,11 @@ import logging
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import IO, Any, Mapping, cast
 
 from fleetctl.apps.kodi import abi
 from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE, PROFILE_MEMBERS, profile_paths, state_spec
+from fleetctl.core.artifacts.compression import GzipWriter, spare_cores
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.store import require_kind
 from fleetctl.core.effects import Capability, Effect
@@ -377,7 +378,12 @@ def _pack_flat(profile: Path, destination: Path) -> list[str]:
         `list[str]`: Member names actually included.  <br>
     """
     included: list[str] = []
-    with tarfile.open(destination, "w:gz", format=tarfile.GNU_FORMAT, compresslevel=_GZIP_LEVEL) as archive:
+    with (
+        destination.open("wb") as target,
+        GzipWriter(target, level=_GZIP_LEVEL, workers=spare_cores()) as packed,
+        # Cast: tarfile only writes and tells here, but is typed to want a whole file.
+        tarfile.open(fileobj=cast(IO[bytes], packed), mode="w:", format=tarfile.GNU_FORMAT) as archive,
+    ):
         for member in PROFILE_MEMBERS:
             path = profile / member
             if path.is_dir():
