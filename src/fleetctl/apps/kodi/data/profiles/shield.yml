@@ -12,7 +12,8 @@ extends: gold
 #   RAM        3,016,708 kB total (~2.88GB), 1.14GB available with Kodi up
 #   Panel      3840x2160, 20 modes incl. 23.976 / 24 / 25 / 50 / 59.94
 #   HDR        HdrCapabilities mSupportedHdrTypes=[2] (HDR10), 500 nits
-#   GUI        already rendering at 1920x1080 over the 4K panel
+#   GUI        1920x1080 over the 4K panel, once `videoscreen.limitgui` is held
+#              at 1080 (gold does); it was found drawing at 3840x2160 2026-12-25
 #
 # The Fire Stick this profile's parent was captured from has 1.7GB.
 
@@ -26,9 +27,9 @@ apply_settings:
       # carrying no `default` attribute, i.e. deliberately set once and then
       # orphaned when the setting moved.
       #
-      # Kodi reserves roughly 3x this value in RAM, so 200MB costs ~600MB of
-      # the 1.14GB measured free. That is the headroom this device has and a
-      # stick does not; do not copy this number into `gold`.
+      # Kodi 21.3 allocates this once per stream, not the 3x older versions
+      # did (`FileCache.cpp`). That is headroom this device has and a stick
+      # does not; do not copy this number into `gold`.
       filecache.memorysize: "200"
 
       # Observed live on the Shield with an explicit value of 30 (minutes) and
@@ -46,6 +47,17 @@ apply_settings:
       # noticeably slower home screen. The Shield has the headroom.
       startup.enablehubpreloading: "true"
 
+    addon_data/plugin.video.themoviedb.helper/settings.xml:
+      # The one device that rebuilds the shared library each night, for all of
+      # them: it is always on and has the most headroom.
+      library_autoupdate: "true"
+
+    addon_data/plugin.video.umbrella/settings.xml:
+      # Gold stops the source search at enough 1080p. This one drives a 4K
+      # panel, so it stops only at enough 4K and otherwise searches in full.
+      preemptive.res.movie: "0"
+      preemptive.res.tv: "0"
+
 # DELIBERATELY NOT SET, each for a reason:
 #
 #   videoscreen.10bitsurfaces — the device reports HDR10, so 10-bit output is
@@ -58,7 +70,7 @@ apply_settings:
 #     23.976 switching, but the entries are version-specific strings that
 #     cannot be verified without watching the switch happen.
 #
-#   videoplayer.adjustrefreshrate — 1 (switch on start and stop) on the live
+#   videoplayer.adjustrefreshrate — 1 (always) on the live
 #     Shield, read 2026-10-21. Suits a 4K panel, so it is inherited unchanged.
 #
 #   audiooutput.* — gold strips these on purpose and this must not put them

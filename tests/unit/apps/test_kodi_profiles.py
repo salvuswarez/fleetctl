@@ -29,8 +29,12 @@ def test_the_deck_profile_inherits_golds_settings() -> None:
     # Assert
     # The Deck adds local-only settings of its own, but every one gold sets
     # still reaches it with gold's value.
+    # Two are its own on purpose: it has the memory for a larger cache, and a
+    # library no other device can rebuild for it.
+    own = {"filecache.memorysize": "200", "library_autoupdate": "true"}
     for relative, entries in gold["apply_settings"]["settings"].items():
-        assert {key: deck["apply_settings"]["settings"][relative][key] for key in entries} == entries
+        expected = {key: own.get(key, value) for key, value in entries.items()}
+        assert {key: deck["apply_settings"]["settings"][relative][key] for key in entries} == expected
     assert deck["apply_view_types"] == gold["apply_view_types"]
     # The hub layout is deliberately not inherited: the Deck's variant adds
     # rows for folders that exist on no other device.

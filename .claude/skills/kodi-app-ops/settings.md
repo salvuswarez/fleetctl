@@ -41,8 +41,12 @@ and **does nothing**. Measured on Kodi 21.3:
 
 A profile carrying careful cache tuning was actually running a 32MB cache. Tune through
 `apply_settings` on `guisettings.xml` (`shield.yml` sets `filecache.memorysize` to 200). The same
-applies to `filecache.buffermode`, `filecache.readfactor`, `filecache.chunksize`. Kodi reserves
-roughly **3x** `memorysize` in RAM, so budget against measured free memory, not total.
+applies to `filecache.buffermode`, `filecache.readfactor`, `filecache.chunksize`. Kodi 21.3
+allocates `memorysize` **once** per stream (`FileCache.cpp`; the 3x rule is from older versions).
+
+**A recipe that omits a setting does not leave it at the default.** The capture's value rides along:
+gold named no cache size, so sticks ran the Shield's 200MB. Name anything that must differ by device.
+The same leak set `videoscreen.limitgui` to 9999 (unlimited), and a Shield drew its menus at 4K.
 
 Do not add a `<cache>` block to `advancedsettings.xml`, and do not trust one you find there — check
 the Kodi version first. That file is still load-bearing: on this fleet it holds the MySQL

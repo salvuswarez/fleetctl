@@ -64,14 +64,18 @@ def test_the_shield_recipe_re_enables_hub_preloading() -> None:
     assert _recipe("shield")["apply_settings"]["settings"][SKIN]["startup.enablehubpreloading"] == "true"
 
 
-def test_gold_keeps_hub_preloading_off_and_names_no_file_cache() -> None:
-    """The load-bearing assertion: a Shield value must not reach the sticks."""
+def test_gold_keeps_hub_preloading_off_and_pins_a_small_file_cache() -> None:
+    """The load-bearing assertion: a Shield value must not reach the sticks.
+
+    Gold used to name no cache size, and that is how one did: the capture
+    carried 200MB and nothing overrode it."""
     # Act
     gold = _recipe("gold")["apply_settings"]["settings"]
 
     # Assert
     assert gold[SKIN]["startup.enablehubpreloading"] == "false"
-    assert not [key for key in gold.get(GUISETTINGS, {}) if key.startswith(("filecache.", "powermanagement."))]
+    assert gold[GUISETTINGS]["filecache.memorysize"] == "64"
+    assert not [key for key in gold[GUISETTINGS] if key.startswith("powermanagement.")]
 
 
 @pytest.mark.parametrize("profile", ["gold", "shield", "deck"])

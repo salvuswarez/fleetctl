@@ -78,6 +78,8 @@ apply_settings:
       # library as .strm files in the folders below; the scan is what turns
       # them into library items, and so into ticks TMDbHelper draws itself.
       videolibrary.updateonstartup: "true"
+      # Gold's 64 is sized for a 1.7GB stick.
+      filecache.memorysize: "200"
 
     addon_data/service.watchedlist/settings.xml:
       # 0 = File (local SQLite), 1 = MySQL — read off the addon's own
@@ -94,6 +96,9 @@ apply_settings:
     # the share on its own. On the SD card, beside the downloads, so the files
     # survive a redeploy even though the library index does not.
     addon_data/plugin.video.themoviedb.helper/settings.xml:
+      # Gold turns this off because the fleet shares one library. This device
+      # has its own.
+      library_autoupdate: "true"
       movies_library: "/run/media/deck/SC400/kodi/Library/Movies/"
       tvshows_library: "/run/media/deck/SC400/kodi/Library/TVShows/"
     addon_data/plugin.video.umbrella/settings.xml:
@@ -140,7 +145,6 @@ prune_addons:
     - plugin.video.umbrella
     - plugin.video.youtube
     - script.embuary.helper
-    - script.embuary.info
     - script.globalsearch
     - script.skinvariables
     - script.texturemaker
