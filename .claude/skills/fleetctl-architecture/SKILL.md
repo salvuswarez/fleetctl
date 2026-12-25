@@ -1,6 +1,6 @@
 ---
 name: fleetctl-architecture
-description: The three-ring architecture (core/packs/apps), the seams, the dependency rules, and the vocabulary. Use when adding a module, deciding where code belongs, or reviewing whether something crossed a ring boundary.
+description: The three-ring architecture (core/packs/apps), the seams, the dependency rules, the Toolkit API that consumers call, and the vocabulary. Use when adding a module, deciding where code belongs, reviewing whether something crossed a ring boundary, or calling fleetctl from Home Assistant or another consumer.
 ---
 
 # fleetctl Architecture Reference
@@ -67,6 +67,10 @@ Tag the device instead. `PROTECTED_TAGS` turns tags into `policy.protected` rule
 the gold source is the entire point — and `protected` denies everything. Tags are the right anchor
 because `inventory/devices.yml` is the one file a reload leaves alone.
 
+`gold` is an exclusive tag, not a filename convention: `Toolkit.set_gold_device` moves it from the
+device that holds it. A build is made from a capture, and only a build is deployable; `kodi.deploy`
+refuses a raw capture.
+
 The gold source is the device the whole capture → build → deploy pipeline depends on: break it with
 an unproven change and every future capture inherits the breakage. Encode a fix as a transform or
 recipe entry, test-deploy it to a disposable device, and only then consider touching the source. This
@@ -111,6 +115,17 @@ four: audit sink, logger, redactor. A step cannot emit audit records because it 
 to — the transport is already wrapped and correlation ids ride a `ContextVar`.
 
 **Composition roots** — the only places construction happens: `cli/bootstrap.py`, the HA integration's setup, `tests/conftest.py`.
+
+## The toolkit and its consumers
+
+`agent/toolkit.py`'s `Toolkit` is the policy-gated API that the MCP server and the Home Assistant
+integration call. A consumer holds no device logic: a behaviour change goes here, and the consumer
+picks it up by moving its version pin.
+
+`list_operations()` returns an **array**, and fleetctl owns the store. A consumer that addresses
+operations by id builds its map from the whole array; a map of only the operations it started itself
+makes reruns of all the others silently do nothing. The registry is in memory and bounded, so the
+oldest finished operations drop out, and only the most recent failed workspaces stay on disk.
 
 ## Config layering
 

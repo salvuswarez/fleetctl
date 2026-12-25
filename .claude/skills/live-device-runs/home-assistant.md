@@ -39,7 +39,8 @@ that simply stops, with no cleanup `rm -f` after it.
 
 **Releasing to it:** tag `vX.Y.Z` and push it, bump the pin in
 `/homeassistant/custom_components/fleetctl/manifest.json` (keep a
-`manifest.json.vOLD.bak`), run the config check, then restart. A tag-only change
+`manifest.json.vOLD.bak`), run the config check, then restart. Make the same bump in
+the `ha-cyberpunk` repo's copy, or its next deploy puts the old pin back. A tag-only change
 **does** make HA reinstall the `pkg @ git+…@tag` requirement: on 2026-12-06 the
 running code's traceback line numbers matched v0.3.32 and not v0.3.31, the day
 after a tag-only bump. The setup of `fleetctl` also stalls HA's startup visibly
