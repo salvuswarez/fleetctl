@@ -54,6 +54,13 @@ device's profile** rather than the newest overall. Both matter because `kodi-ref
 mixed fleet without naming a build — publishing one Deck build made it the newest, and every Fire
 Stick would have received it.
 
+**An identical build is reused, not remade.** `kodi.build` records a `fingerprint` of the capture's name,
+the recipe as resolved, the per-transform config, the fleetctl version and every file in the Kodi pack,
+and returns the newest build for the profile when it matches. Only the newest: `kodi-refresh` deploys
+without naming a build, so reusing an older one would send devices something else. Anything a build
+starts to depend on must go into the fingerprint, or a stale build is reused silently. To force a new
+build, delete the old one.
+
 **A build made for another device must say so.** By default a build takes the recipe of the device
 that was *captured*. Apply Gold from a Fire TV to the Shield therefore produced a `gold` build; the
 deploy that followed named no build, passed over it as the wrong profile, and restored the Shield's

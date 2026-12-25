@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import IO, Any, Mapping, cast
 
 from fleetctl.apps.kodi import abi
+from fleetctl.apps.kodi.fingerprint import build_fingerprint
 from fleetctl.apps.kodi.spec import APP_ID, DEFAULT_PROFILE, PROFILE_MEMBERS, profile_paths, state_spec
 from fleetctl.core.artifacts.compression import GzipWriter, spare_cores
 from fleetctl.core.artifacts.ref import ArtifactRef
-from fleetctl.core.artifacts.store import require_kind
+from fleetctl.core.artifacts.store import ArtifactInfo, require_kind
 from fleetctl.core.effects import Capability, Effect
-from fleetctl.core.errors import FleetError
+from fleetctl.core.errors import ArtifactError, FleetError
 from fleetctl.core.state import AppStateSpec
 from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec, TransformStepContext
 
@@ -94,11 +95,15 @@ def capture(context: DeviceStepContext) -> StepResult:
 def build(context: TransformStepContext) -> StepResult:
     """Shape a captured profile into a deployable build.
 
+    Returns the newest build for the profile instead, when it was made from the
+    same capture in the same way: applying one capture to several devices would
+    otherwise repeat a minute and a half of work for each.
+
     **PARAMETERS:**
         `context` (TransformStepContext): The transform chain, artifact store, and resolved config. Carries no transport, so this step cannot touch a device.  <br>
 
     **RETURNS:**
-        `StepResult`: Carries the published build under the ``build`` artifact role.  <br>
+        `StepResult`: Carries the build, new or reused, under the ``build`` artifact role.  <br>
 
     **RAISES:**
         `FleetError`: If no source capture was named, it does not exist, or the archive has no recognizable profile.  <br>
@@ -110,6 +115,12 @@ def build(context: TransformStepContext) -> StepResult:
         raise FleetError("No source capture was named to build from")
     ref = ArtifactRef.parse(str(source))
     recipe = str(context.config.get("profile") or "")
+
+    fingerprint = build_fingerprint(ref.wire, recipe, context.transforms, context.config)
+    existing = _same_build(context, recipe, fingerprint)
+    if existing is not None:
+        context.handle.log(f"Reusing {existing.ref.wire}: nothing has changed since it was built from {ref.wire}. Delete it to force a new build.")
+        return _built(existing.ref, ref, recipe, str(existing.meta.get("machines") or ""), summary=f"Reused {existing.ref.wire}")
 
     context.handle.log(f"Building from {ref.wire}" + (f" with the {recipe} profile..." if recipe else "..."))
     local = context.artifacts.get(ref, context.workspace / ref.name)
@@ -141,17 +152,55 @@ def build(context: TransformStepContext) -> StepResult:
     # hardware it was not shaped for; the composition root resolved it. The
     # machines are recorded because the profile name alone cannot catch two
     # device types sharing one recipe.
-    meta = {"app": APP_ID, "source": ref.wire, "profile": recipe, "machines": ",".join(machines)}
+    meta = {"app": APP_ID, "source": ref.wire, "profile": recipe, "machines": ",".join(machines), "fingerprint": fingerprint}
     info = context.artifacts.put(output, build_ref, meta=meta)
     context.handle.log(f"Build ready: {build_ref.wire} ({info.size // 1024}KB)")
-    # `build` is in the facts as well as the artifacts because facts are what an
-    # operation snapshot carries: a caller chaining a deploy must send exactly
-    # this build, and "the newest one" is not always it.
+    return _built(build_ref, ref, recipe, ",".join(machines), summary=f"Built {build_ref.wire}")
+
+
+def _built(build_ref: ArtifactRef, source: ArtifactRef, recipe: str, machines: str, *, summary: str) -> StepResult:
+    """RETURNS: StepResult: What `build` reports.
+
+    `build` is in the facts as well as the artifacts because facts are what an
+    operation snapshot carries: a caller chaining a deploy must send exactly
+    this build, and "the newest one" is not always it.
+    """
     return StepResult(
-        summary=f"Built {build_ref.wire}",
+        summary=summary,
         artifacts={"build": build_ref},
-        facts={"build": build_ref.wire, "source": ref.wire, "profile": recipe, "machines": ",".join(machines)},
+        facts={"build": build_ref.wire, "source": source.wire, "profile": recipe, "machines": machines},
     )
+
+
+def _same_build(context: TransformStepContext, recipe: str, fingerprint: str) -> ArtifactInfo | None:
+    """Find an existing build identical to the one about to be made.
+
+    Only the newest build for the profile qualifies. A deploy that names no
+    build takes the newest, so after reusing an older one it would send a device
+    something other than what this step just reported.
+
+    **PARAMETERS:**
+        `context` (TransformStepContext): Holds the artifact store.  <br>
+        `recipe` (str): The profile being built, empty for the default.  <br>
+        `fingerprint` (str): What the new build would be made from, empty when that is unknown.  <br>
+
+    **RETURNS:**
+        `ArtifactInfo | None`: The build to reuse, or `None` to make a new one.  <br>
+    """
+    if not fingerprint:
+        return None
+    try:
+        found = context.artifacts.list(BUILDS)
+    except ArtifactError as exc:
+        # Reuse only saves time, so not knowing costs a rebuild and nothing else.
+        LOGGER.warning("Could not look for a build to reuse: %s", exc)
+        return None
+    for info in found:
+        if info.meta_error:
+            return None
+        if _profile_of(info) == (recipe or DEFAULT_PROFILE):
+            return info if info.meta.get("fingerprint") == fingerprint else None
+    return None
 
 
 def deploy(context: DeviceStepContext) -> StepResult:
