@@ -60,7 +60,11 @@ class ArtifactStore(Protocol):
         """RETURNS: bool: Whether `ref` is present."""
 
     def delete(self, ref: ArtifactRef) -> None:
-        """Remove `ref`. Absent artifacts are not an error."""
+        """Remove `ref`. Absent artifacts are not an error.
+
+        **RAISES:**
+            `ArtifactError`: If `ref` is still there afterwards.  <br>
+        """
 
     def latest(self, kind: str) -> ArtifactRef:
         """RETURNS: ArtifactRef: The newest artifact under `kind`."""
@@ -169,9 +173,16 @@ class LocalArtifactStore:
         return self._path(ref).is_file()
 
     def delete(self, ref: ArtifactRef) -> None:
-        """Remove `ref` and its sidecar. Absent artifacts are not an error."""
-        self._path(ref).unlink(missing_ok=True)
-        self._meta_path(ref).unlink(missing_ok=True)
+        """Remove `ref` and its sidecar. Absent artifacts are not an error.
+
+        **RAISES:**
+            `ArtifactError`: If either file could not be removed.  <br>
+        """
+        try:
+            self._path(ref).unlink(missing_ok=True)
+            self._meta_path(ref).unlink(missing_ok=True)
+        except OSError as exc:
+            raise ArtifactError(f"Could not delete {ref.wire}: {exc}", ref=ref.wire) from exc
 
     def latest(self, kind: str) -> ArtifactRef:
         """Resolve the newest artifact under `kind`.

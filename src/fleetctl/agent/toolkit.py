@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from fleetctl.cli.bootstrap import Container
+from fleetctl.core.artifacts.ref import ArtifactRef, captured_device
+from fleetctl.core.artifacts.store import ArtifactInfo
 from fleetctl.core.effects import Effect
 from fleetctl.core.errors import FleetError
 from fleetctl.core.inventory.device import normalize_display_name, normalize_tag
@@ -26,6 +28,11 @@ LOGGER = logging.getLogger(__name__)
 # clears it everywhere else, whichever verb is used — `kodi-capture-gold`
 # targets `tags: [gold]` and a second gold device would silently double it.
 EXCLUSIVE_TAGS: frozenset[str] = frozenset({"gold"})
+
+# What may be deleted here, and the step parameter naming one while it is in
+# use. Base images and device state are absent on purpose: installs and
+# restores depend on them, and nothing lists them for a person to tidy.
+_DELETABLE: Mapping[str, tuple[str, str]] = {"captures": ("kodi.build", "source"), "builds": ("kodi.deploy", "build")}
 
 
 class ApprovalRequired(FleetError):
@@ -236,7 +243,7 @@ class Toolkit:
             `kind` (str): Artifact kind, e.g. ``builds`` or ``captures``.  <br>
 
         **RETURNS:**
-            `list[dict[str, Any]]`: Each artifact's reference, size, age, and recorded metadata. Empty when the store holds none of that kind.  <br>
+            `list[dict[str, Any]]`: Each artifact's reference, size, age, recorded metadata, and the id of the device it came from (``""`` if unknown). Empty when the store holds none of that kind.  <br>
         """
         return [
             {
@@ -246,6 +253,7 @@ class Toolkit:
                 "size": info.size,
                 "created_at": info.created_at,
                 "meta": dict(info.meta),
+                "device_id": _origin(info),
             }
             for info in self.container.artifacts.list(kind)
         ]
@@ -696,7 +704,70 @@ class Toolkit:
             )
         return {"id": device_id, "removed": removed, "tags": tags, "cancelled": cancelled}
 
+    def delete_artifact(self, wire: str, *, approve: bool = False) -> dict[str, Any]:
+        """Permanently delete one capture or build.
+
+        Builds made from a deleted capture are kept: a build is complete on
+        its own, and still names the device it came from.
+
+        **PARAMETERS:**
+            `wire` (str): The artifact's reference, from `list_artifacts`.  <br>
+            `approve` (bool): Whether the caller approves, when the policy asks.  <br>
+
+        **RETURNS:**
+            `dict[str, Any]`: The reference, and whether there was anything to delete.  <br>
+
+        **RAISES:**
+            `FleetError`: If the reference is not a capture or build, running work is using it, or it could not be deleted.  <br>
+            `ApprovalRequired`: If the policy asks and `approve` is false.  <br>
+            `PolicyDenied`: If the policy refuses outright.  <br>
+        """
+        action = "artifacts.delete"
+        ref = ArtifactRef.parse(wire)
+        if ref.kind not in _DELETABLE:
+            raise FleetError(f"{ref.wire} cannot be deleted here; only {' and '.join(_DELETABLE)} can")
+        decision = self.container.policy.check(actor=self.actor, step_id=action, effect=Effect.DESTRUCTIVE)
+        if decision.denied:
+            self._record_denial(action, ref.wire, decision.reason)
+            raise PolicyDenied(decision.reason)
+        if decision.verdict is Verdict.CONFIRM and not approve:
+            raise ApprovalRequired(decision.reason, (f"{action} on {ref.wire}",))
+        user = self._using(ref)
+        if user is not None:
+            raise FleetError(f"{ref.wire} is busy: {user} is using it")
+
+        artifacts = self.container.artifacts
+        found = artifacts.exists(ref)
+        outcome = Outcome.FAILED
+        try:
+            artifacts.delete(ref)
+            outcome = Outcome.OK if found else Outcome.SKIPPED
+        finally:
+            with correlate(actor=self.actor):
+                self.container.audit.write(AuditEvent.build(AuditKind.CONFIG, action, target=ref.wire, outcome=outcome, detail={"surface": "agent"}))
+        return {"ref": ref.wire, "removed": found}
+
     # -- Internal ----------------------------------------------------------
+
+    def _using(self, ref: ArtifactRef) -> str | None:
+        """Find running work that reads `ref`.
+
+        Work that names no artifact picks one for itself once it runs, so it
+        counts as using any of that kind.
+
+        **PARAMETERS:**
+            `ref` (ArtifactRef): The artifact about to be deleted.  <br>
+
+        **RETURNS:**
+            `str | None`: The operation's id, or None if nothing is using it.  <br>
+        """
+        step_id, param = _DELETABLE[ref.kind]
+        for op_id, snapshot in self.container.operations.all_snapshots().items():
+            if snapshot["status"] != OperationStatus.RUNNING.value or snapshot["step_id"] != step_id:
+                continue
+            if snapshot["params"].get(param) in (None, "", ref.wire):
+                return op_id
+        return None
 
     def _cancel_work_against(self, device_id: str) -> list[str]:
         """Ask every operation running against one device to stop.
@@ -800,6 +871,12 @@ class Toolkit:
                     detail={"reason": reason, "surface": "agent"},
                 )
             )
+
+
+def _origin(info: ArtifactInfo) -> str:
+    """RETURNS: str: Id of the device an artifact came from, directly or through the capture it was built from. Empty if neither is recorded."""
+    capture = info.ref.name if info.ref.kind == "captures" else str(info.meta.get("source") or "")
+    return str(info.meta.get("device_id") or captured_device(capture))
 
 
 def _describe(plan: Plan) -> dict[str, Any]:
