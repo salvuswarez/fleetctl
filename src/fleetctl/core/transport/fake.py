@@ -17,7 +17,7 @@ class RecordedCall:
     """One interaction a `FakeTransport` was asked to perform.
 
     **PARAMETERS:**
-        `kind` (str): One of ``exec``, ``put``, or ``get``.  <br>
+        `kind` (str): One of ``exec``, ``put``, ``get``, ``read_archive`` or ``write_archive``.  <br>
         `argument` (str): The command, or the remote path for a transfer.  <br>
         `effect` (Effect): The effect the caller declared.  <br>
     """
@@ -70,11 +70,7 @@ class FakeTransport:
         """
         self._require(Capability.EXEC)
         self.calls.append(RecordedCall("exec", command, effect))
-        if command in self.failures:
-            raise CommandFailedError(self.failures[command], target=self.target, command=command)
-        if command not in self.responses:
-            raise CommandFailedError(f"FakeTransport has no scripted response for {command!r}", target=self.target, command=command)
-        return self.responses[command]
+        return self._scripted(command)
 
     def exec_ok(self, command: str, *, effect: Effect = Effect.MUTATING, timeout_s: float | None = None) -> str:
         """RETURNS: str: The scripted output, or `""` if the command was scripted to fail or is unknown."""
@@ -112,6 +108,32 @@ class FakeTransport:
         local_path.write_bytes(payload)
         return len(payload)
 
+    def read_archive(self, command: str, local_path: Path, *, effect: Effect = Effect.READ) -> int:
+        """Write the scripted output of `command` to `local_path`.
+
+        **RAISES:**
+            `UnsupportedCapabilityError`: If `Capability.FILES` was not configured.  <br>
+            `CommandFailedError`: If `command` is scripted to fail, or was never scripted at all.  <br>
+        """
+        self._require(Capability.FILES)
+        self.calls.append(RecordedCall("read_archive", command, effect))
+        payload = self._scripted(command).encode("utf-8")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(payload)
+        return len(payload)
+
+    def write_archive(self, local_path: Path, command: str, *, effect: Effect = Effect.MUTATING) -> int:
+        """Record a streamed upload and report the source file's size.
+
+        **RAISES:**
+            `UnsupportedCapabilityError`: If `Capability.FILES` was not configured.  <br>
+            `CommandFailedError`: If `command` is scripted to fail, or was never scripted at all.  <br>
+        """
+        self._require(Capability.FILES)
+        self.calls.append(RecordedCall("write_archive", command, effect))
+        self._scripted(command)
+        return local_path.stat().st_size
+
     def free_bytes(self, remote_path: str) -> int:
         """RETURNS: int: The configured `free_space` value."""
         return self.free_space
@@ -119,6 +141,13 @@ class FakeTransport:
     def commands(self) -> list[str]:
         """RETURNS: list[str]: Every command passed to `exec`/`exec_ok`, in order."""
         return [call.argument for call in self.calls if call.kind == "exec"]
+
+    def _scripted(self, command: str) -> str:
+        if command in self.failures:
+            raise CommandFailedError(self.failures[command], target=self.target, command=command)
+        if command not in self.responses:
+            raise CommandFailedError(f"FakeTransport has no scripted response for {command!r}", target=self.target, command=command)
+        return self.responses[command]
 
     def _require(self, capability: Capability) -> None:
         if capability not in self.supported:

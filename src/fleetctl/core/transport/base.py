@@ -104,6 +104,49 @@ class FileTransfer(Protocol):
 
 
 @runtime_checkable
+class ArchiveStreaming(Protocol):
+    """Can pipe a gzip stream straight into or out of a command on the target.
+
+    Separate from `FileTransfer`, and optional: moving an archive through a
+    file on the device means writing it there, compressing or expanding it
+    there, and only then unpacking it, each waiting for the last.
+    """
+
+    def read_archive(self, command: str, local_path: Path, *, effect: Effect = Effect.READ) -> int:
+        """Run `command`, whose output is one gzip stream, and write that stream to `local_path`.
+
+        **PARAMETERS:**
+            `command` (str): A shell pipeline writing gzip to stdout.  <br>
+            `local_path` (Path): Where the bytes land.  <br>
+            `effect` (Effect, optional): What the command does to the target. Defaults to `Effect.READ`.  <br>
+
+        **RETURNS:**
+            `int`: Bytes written to `local_path`.  <br>
+
+        **RAISES:**
+            `TransportError`: If the stream was incomplete or corrupt, or any stage of `command` failed.  <br>
+        """
+
+    def write_archive(self, local_path: Path, command: str, *, effect: Effect = Effect.MUTATING) -> int:
+        """Run `command` with the contents of `local_path` as its input.
+
+        Success means the command exited cleanly, not that every byte reached
+        it: check what it produced.
+
+        **PARAMETERS:**
+            `local_path` (Path): The file to send.  <br>
+            `command` (str): A shell pipeline reading stdin.  <br>
+            `effect` (Effect, optional): What the command does to the target. Defaults to `Effect.MUTATING`.  <br>
+
+        **RETURNS:**
+            `int`: Bytes sent.  <br>
+
+        **RAISES:**
+            `TransportError`: If the stream broke, or any stage of `command` failed.  <br>
+        """
+
+
+@runtime_checkable
 class Transport(Reachable, CommandRunner, FileTransfer, Protocol):
     """Everything a step may do to a device."""
 

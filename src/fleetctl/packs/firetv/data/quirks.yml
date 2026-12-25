@@ -12,6 +12,17 @@ split_gzip: true
 # device. shell() and pull() are unaffected.
 push_via_netcat: true
 
+# Pipe archives straight between the host and `tar`, rather than staging a tar,
+# gzipping it and then transferring it: on an AFTS those took 76s, 125s and 34s
+# in turn. Streaming overlaps them and needs no space on the device.
+#
+# Capture VERIFIED on an AFTKA 2026-12-25: a 278MB profile in 22s, 11,775
+# members read end to end, against about four minutes staged.
+# Restore, and either direction on an AFTS, NOT yet run on hardware. On here
+# regardless because a stream is checked before it replaces anything, and one
+# that fails is redone by staging, which costs time and nothing else.
+stream_archives: true
+
 # `pm disable-user` is blocked for many system packages from a non-root shell
 # on Fire OS 5.x and fails without a usable error. Verify against the device's
 # own list rather than trusting the command.

@@ -19,10 +19,12 @@ class AndroidQuirks:
         `app_data_root` (str): Where per-app external data directories live.  <br>
         `disk_headroom` (float): Multiple of an archive's size that must be free before pushing it — at peak the device holds the archive, its decompressed form, and the extracted tree.  <br>
         `min_unpack_bytes_per_s` (float): Floor throughput assumed for on-device unpacking, used to scale timeouts by archive size rather than using a flat one.  <br>
+        `stream_archives` (bool): Pipe archives straight between the host and `tar` on the device, instead of staging, compressing and transferring in turn. Falls back to staging when a stream fails.  <br>
     """
 
     split_gzip: bool = False
     push_via_netcat: bool = False
+    stream_archives: bool = False
     verify_disable_user: bool = False
     external_storage: str = "/sdcard"
     # The canonical adb-writable staging path, readable by the installer on
@@ -45,6 +47,7 @@ class AndroidQuirks:
         fields = {
             "split_gzip": bool,
             "push_via_netcat": bool,
+            "stream_archives": bool,
             "verify_disable_user": bool,
             "external_storage": str,
             "apk_staging_dir": str,

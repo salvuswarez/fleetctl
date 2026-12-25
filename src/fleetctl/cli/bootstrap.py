@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from fleetctl.core.appmgr import AppManager
+from fleetctl.core.artifacts.cache import CachingArtifactStore
 from fleetctl.core.artifacts.smb import SmbArtifactStore, SmbSettings
 from fleetctl.core.artifacts.store import ArtifactStore, LocalArtifactStore
 from fleetctl.core.config.dotenv import load_dotenv
@@ -35,6 +36,8 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_HOME = Path.home() / ".fleetctl"
 DEFAULT_CONFIG_DIR = Path("config")
+# About eight Kodi profiles. A Home Assistant box has a 28GB disk in all.
+DEFAULT_CACHE_MB = 3072
 
 
 @dataclass(frozen=True)
@@ -270,11 +273,25 @@ def _under_home(configured: Any, home: Path, default_name: str) -> Path:
     return path if path.is_absolute() else home / path
 
 
+def _cache_mb(configured: Any) -> int:
+    """RETURNS: int: The artifact cache's size limit in MB, 0 for no cache.
+
+    **RAISES:**
+        `FleetError`: If `artifacts.cache_mb` is not a whole number of at least 0.  <br>
+    """
+    if configured is None:
+        return DEFAULT_CACHE_MB
+    if isinstance(configured, bool) or not isinstance(configured, int) or configured < 0:
+        raise FleetError(f"artifacts.cache_mb must be a whole number of megabytes, or 0 for no cache; got {configured!r}")
+    return configured
+
+
 def _artifact_store(config: Mapping[str, Any], home: Path) -> ArtifactStore:
     """Pick the artifact backend from config.
 
     Local unless an SMB block is configured and complete, so an install with
-    no share still works rather than failing at startup.
+    no share still works rather than failing at startup. A share is read
+    through a local cache unless `cache_mb` is 0.
 
     **PARAMETERS:**
         `config` (Mapping[str, Any]): The `artifacts` block.  <br>
@@ -287,7 +304,9 @@ def _artifact_store(config: Mapping[str, Any], home: Path) -> ArtifactStore:
     if isinstance(smb, Mapping):
         settings = SmbSettings.from_mapping(smb)
         if settings.configured:
-            return SmbArtifactStore(settings)
+            share = SmbArtifactStore(settings)
+            cache_mb = _cache_mb(config.get("cache_mb"))
+            return CachingArtifactStore(share, home / "cache", max_bytes=cache_mb * 1024 * 1024) if cache_mb else share
         LOGGER.warning("artifacts.smb is present but incomplete; falling back to the local store")
     return LocalArtifactStore(_under_home(config.get("local_root"), home, "artifacts"))
 

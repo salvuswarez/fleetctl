@@ -22,6 +22,11 @@ LOGGER = logging.getLogger(__name__)
 CAPTURES = "captures"
 BUILDS = "builds"
 
+# gzip's fastest level. On a real profile (278MB) level 9, Python's default,
+# took 3.4 times the CPU to save 3% (162MB against 167MB), and the box running
+# Home Assistant has a small CPU.
+_GZIP_LEVEL = 1
+
 CAPTURE = StepSpec(
     id="kodi.capture",
     summary="Capture a device's live Kodi profile as a raw artifact.",
@@ -372,7 +377,7 @@ def _pack_flat(profile: Path, destination: Path) -> list[str]:
         `list[str]`: Member names actually included.  <br>
     """
     included: list[str] = []
-    with tarfile.open(destination, "w:gz", format=tarfile.GNU_FORMAT) as archive:
+    with tarfile.open(destination, "w:gz", format=tarfile.GNU_FORMAT, compresslevel=_GZIP_LEVEL) as archive:
         for member in PROFILE_MEMBERS:
             path = profile / member
             if path.is_dir():

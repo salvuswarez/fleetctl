@@ -8,8 +8,9 @@ import shlex
 import socket
 import threading
 import time
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import CommandFailedError, DeviceClosedHandshakeError, DeviceHandshakeTimeoutError, DeviceUnauthorizedError, TransportError
@@ -43,6 +44,13 @@ _TRANSFER_TIMEOUT_S = 180.0
 # truncated archives. A Kodi profile runs to hundreds of MB, so a flat 180s
 # was never enough for the largest of them.
 _TRANSFER_FLOOR_BYTES_PER_S = 1_000_000.0
+# How long a stream may go without moving a byte. Longer than a round trip:
+# the device is packing or unpacking thousands of small files at the other end.
+_STREAM_STALL_S = 120.0
+# Most the stream check expands at once. It throws the output away, and one
+# chunk of gzip can expand a thousandfold.
+_INFLATE_STEP = 1024 * 1024
+_STREAM_DONE = "__fleetctl_streamed__"
 
 CAPABILITIES: frozenset[Capability] = frozenset(
     {
@@ -310,7 +318,7 @@ class AdbTransport:
         **RAISES:**
             `TransportError`: If the stream failed. The partial file is kept, and the error says how much landed.  <br>
         """
-        listener = self._listener(f"< {shlex.quote(remote_path)}")
+        listener = self._listener(lambda nc: f"{nc} < {shlex.quote(remote_path)}")
         listener.start()
         received = 0
         try:
@@ -410,7 +418,7 @@ class AdbTransport:
         # stdin -- the ADB shell's, which never closes -- is still open.
         # Pointing that at /dev/null is what lets it flush and exit.
         stdin = "< /dev/null " if self._toolset_dir else ""
-        listener = self._listener(f"{stdin}> {shlex.quote(remote_path)}")
+        listener = self._listener(lambda nc: f"{nc} {stdin}> {shlex.quote(remote_path)}")
         listener.start()
         try:
             sock = self._connect_to_listener()
@@ -438,8 +446,96 @@ class AdbTransport:
         finally:
             listener.stop()
 
-    def _listener(self, redirection: str) -> _NetcatListener:
-        """RETURNS: _NetcatListener: An `nc -l` with `redirection`, in the form this box can run.
+    def read_archive(self, command: str, local_path: Path, *, effect: Effect = Effect.READ) -> int:
+        """Stream the gzip `command` writes on the device straight to `local_path`.
+
+        Nothing is staged on the device, so packing, compressing and sending
+        overlap. Measured on an `AFTKA`: a 278MB profile landed complete in
+        22s, against minutes for tar, then gzip, then a pull.
+
+        The size is not known in advance, so the end is where the gzip stream
+        itself ends. That also checks its CRC, which covers every byte.
+
+        **RETURNS:**
+            `int`: Bytes written to `local_path`.  <br>
+
+        **RAISES:**
+            `TransportError`: If the stream was incomplete or corrupt, or any stage of `command` failed.  <br>
+        """
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        # `nc` may report the reader hanging up as a failure. Whether the bytes
+        # arrived is settled here, so only the command's own status counts.
+        listener = self._listener(lambda nc: f"set -o pipefail; {command} | {{ {nc} || true; }} && echo {_STREAM_DONE}")
+        listener.start()
+        received = 0
+        inflate = zlib.decompressobj(wbits=31)
+        try:
+            sock = self._connect_to_listener()
+            try:
+                sock.settimeout(_STREAM_STALL_S)
+                with open(local_path, "wb") as handle:
+                    while not inflate.eof:
+                        chunk = sock.recv(_CHUNK)
+                        if not chunk:
+                            raise TransportError(f"Archive stream from {self._address} ended early, after {received} bytes", target=self._address)
+                        handle.write(chunk)
+                        received += len(chunk)
+                        _inflate(inflate, chunk)
+            finally:
+                sock.close()
+        except (OSError, zlib.error) as exc:
+            raise TransportError(f"Archive stream from {self._address} failed after {received} bytes: {exc}", target=self._address) from exc
+        finally:
+            listener.stop()
+        self._require_streamed(listener, command)
+        return received
+
+    def write_archive(self, local_path: Path, command: str, *, effect: Effect = Effect.MUTATING) -> int:
+        """Stream `local_path` into `command` on the device.
+
+        Half-closes when the last byte is sent and waits for the device to
+        finish. toybox `nc` drops what it has not yet read once *both* ends are
+        closed, which is what cost uploads their last 8-24KB.
+
+        **RETURNS:**
+            `int`: Bytes sent.  <br>
+
+        **RAISES:**
+            `TransportError`: If the stream broke, or any stage of `command` failed.  <br>
+        """
+        # As in `_stream_via_netcat`: busybox `nc` needs its stdin closed to
+        # exit, and toybox `nc` needs it open or it closes its own end early.
+        stdin = " < /dev/null" if self._toolset_dir else ""
+        listener = self._listener(lambda nc: f"set -o pipefail; {{ {nc}{stdin} || true; }} | {command} && echo {_STREAM_DONE}")
+        listener.start()
+        sent = 0
+        try:
+            sock = self._connect_to_listener()
+            try:
+                sock.settimeout(_STREAM_STALL_S)
+                with open(local_path, "rb") as handle:
+                    while chunk := handle.read(_CHUNK):
+                        sock.sendall(chunk)
+                        sent += len(chunk)
+                sock.shutdown(socket.SHUT_WR)
+                listener.stop()
+            finally:
+                sock.close()
+        except OSError as exc:
+            raise TransportError(f"Archive stream to {self._address} failed after {sent} bytes: {exc}", target=self._address) from exc
+        finally:
+            listener.stop()
+        self._require_streamed(listener, command)
+        return sent
+
+    def _require_streamed(self, listener: _NetcatListener, command: str) -> None:
+        """Raise unless every stage of a streamed command exited 0. ADB's shell reports no status, so the marker is the only sign."""
+        if not listener.output.endswith(_STREAM_DONE):
+            said = listener.output or str(listener.error or "no output")
+            raise CommandFailedError(f"Archive command failed on {self._address}: {said}", target=self._address, command=command)
+
+    def _listener(self, command: Callable[[str], str]) -> _NetcatListener:
+        """RETURNS: _NetcatListener: `command`, given an `nc -l` in the form this box can run.
 
         A box on the legacy toolset is also one that serves a single ADB
         session (the Fire OS 5.1.1 AFTS), and closes a second connection on
@@ -449,8 +545,8 @@ class AdbTransport:
         keeps the separate connection its transfers were verified with.
         """
         if self._toolset_dir:
-            return _NetcatListener(self._address, self._keys, self._port, f"nc -l -p {NC_PORT} {redirection}", share=self)
-        return _NetcatListener(self._address, self._keys, self._port, f"toybox nc -l -p {NC_PORT} {redirection}")
+            return _NetcatListener(self._address, self._keys, self._port, command(f"nc -l -p {NC_PORT}"), share=self)
+        return _NetcatListener(self._address, self._keys, self._port, command(f"toybox nc -l -p {NC_PORT}"))
 
     def _connect_to_listener(self) -> socket.socket:
         """Connect to the device's listener, retrying while it binds."""
@@ -502,7 +598,8 @@ class _NetcatListener:
         self._port = port
         self._command = command
         self._share = share
-        self._error: Exception | None = None
+        self.output = ""
+        self.error: Exception | None = None
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"nc-listener-{address}")
 
     def start(self) -> None:
@@ -516,8 +613,8 @@ class _NetcatListener:
             `TransportError`: If a listener sharing the caller's connection is still running. It holds that connection's lock, so every later command would block behind it; failing now is the only alternative to hanging.  <br>
         """
         self._thread.join(timeout=_SETTLE_TIMEOUT_S)
-        if self._error is not None:
-            LOGGER.debug("Netcat listener on %s ended with: %s", self._address, self._error)
+        if self.error is not None:
+            LOGGER.debug("Netcat listener on %s ended with: %s", self._address, self.error)
         if self._share is not None and self._thread.is_alive():
             raise TransportError(f"nc on {self._address} did not exit after the transfer; its ADB connection is unusable", target=self._address)
 
@@ -525,20 +622,33 @@ class _NetcatListener:
         command = self._command
         if self._share is not None:
             try:
-                self._share.exec(command, timeout_s=_LISTENER_TIMEOUT_S)
+                self.output = self._share.exec(command, timeout_s=_LISTENER_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001 - surfaced through put()'s digest check
-                self._error = exc
+                self.error = exc
             return
         try:
             transport = AdbTransport(self._address, self._keys, port=self._port, use_netcat=False)
             transport.connect()
             try:
                 # Blocks for the whole transfer, not one round-trip.
-                transport.exec(command, timeout_s=_LISTENER_TIMEOUT_S)
+                self.output = transport.exec(command, timeout_s=_LISTENER_TIMEOUT_S)
             finally:
                 transport.close()
         except Exception as exc:  # noqa: BLE001 - surfaced through put()'s digest check
-            self._error = exc
+            self.error = exc
+
+
+def _inflate(stream: Any, data: bytes) -> None:
+    """Advance a decompressor through `data`, discarding the output in bounded steps.
+
+    Runs until it has nothing left to give, not merely until the input is
+    used up: the end of the stream is only noticed once its last output is out.
+    """
+    while True:
+        expanded = stream.decompress(data, _INFLATE_STEP)
+        data = stream.unconsumed_tail
+        if stream.eof or (not data and len(expanded) < _INFLATE_STEP):
+            return
 
 
 def _file_md5(path: Path) -> str:
