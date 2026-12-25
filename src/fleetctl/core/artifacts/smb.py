@@ -7,10 +7,11 @@ import json
 import logging
 import shutil
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, TypeVar
+from typing import Any, Callable, Iterator, Mapping, TypeVar
 
 from fleetctl.core.artifacts.ref import ArtifactRef
 from fleetctl.core.artifacts.store import UPLOADING, ArtifactInfo, parse_meta
@@ -19,11 +20,16 @@ from fleetctl.core.errors import ArtifactError
 
 LOGGER = logging.getLogger(__name__)
 
-# Each read or write is one blocking round trip. At 64KB a 350MB build came down
-# from the router at 1MB/s, about 60ms a request on a link with a 0.25ms ping,
-# so the wait is per request and fewer, larger ones should cut it. smbprotocol shrinks a request to what the server negotiated and has credits
-# for, so asking for more is safe against a small server.
+# How much of a local file is read at a time while uploading. It does not make the
+# requests bigger: smbprotocol cuts each one to what the server negotiated, and the
+# router's Samba 3.6 speaks SMB 2.0.2, which stops at 64KB.
 _CHUNK = 1024 * 1024
+# Reads kept outstanding during a download. One at a time, a 377MB capture took
+# 6.5 minutes from the router: about 60ms a request on a link with a 0.25ms ping,
+# nearly all of it waiting. Requests cannot be made larger, so they overlap.
+_IN_FLIGHT = 16
+# One credit's worth, and so the most a request can carry without multi-credit support.
+_MAX_READ = 64 * 1024
 
 # Without this, smbprotocol opens a file exclusively and a second reader gets
 # STATUS_SHARING_VIOLATION. Listing a kind reads every sidecar, and the panel
@@ -60,6 +66,8 @@ _SESSION_GONE = frozenset(
 # STATUS_OBJECT_NAME_NOT_FOUND and STATUS_OBJECT_PATH_NOT_FOUND: the only
 # answers that mean the artifact is genuinely not there.
 _NOT_FOUND = frozenset({0xC0000034, 0xC000003A})
+# STATUS_INSUFFICIENT_RESOURCES: the server is out of memory or handles.
+_OVERLOADED = 0xC000009A
 _CONTENTION_BACKOFF_S = 0.15
 # Payloads land under this suffix and are renamed into place once whole, so a
 # transfer cut off mid-flight leaves nothing that reads as a finished artifact.
@@ -165,10 +173,10 @@ class SmbArtifactStore:
             except Exception as exc:
                 if attempt == _RETRIES - 1:
                     raise
-                if _is_contended(exc):
+                if _is_contended(exc) or _status(exc) == _OVERLOADED:
                     # Resetting the session would not help and costs a
                     # reconnect; the competing handle closes on its own.
-                    LOGGER.debug("SMB path contended, retrying: %s", exc)
+                    LOGGER.debug("SMB path contended or server busy, retrying: %s", exc)
                     time.sleep(_CONTENTION_BACKOFF_S * (attempt + 1))
                     continue
                 if not _is_transient(exc):
@@ -256,18 +264,26 @@ class SmbArtifactStore:
         # retry inside this call may resume.
         local_path.unlink(missing_ok=True)
         cache: dict[str, Any] = {}
+        in_flight = _IN_FLIGHT
 
         def _download() -> None:
+            nonlocal in_flight
             expected = int(smbclient.stat(remote, connection_cache=cache).st_size)
             offset = local_path.stat().st_size if local_path.exists() else 0
             if offset:
                 LOGGER.info("Resuming %s at %d of %d bytes", ref.wire, offset, expected)
             with (
-                smbclient.open_file(remote, mode="rb", share_access=_SHARE_READ, buffering=_CHUNK, connection_cache=cache) as source,
+                smbclient.open_file(remote, mode="rb", share_access=_SHARE_READ, buffering=0, connection_cache=cache) as source,
                 open(local_path, "ab") as target,
             ):
-                source.seek(offset)
-                shutil.copyfileobj(source, target, _CHUNK)
+                try:
+                    for block in _overlapped(source.fd, offset, expected, in_flight):
+                        target.write(block)
+                except Exception as exc:
+                    if _status(exc) == _OVERLOADED:
+                        # Slow beats failed: the retry asks for one at a time.
+                        in_flight = 1
+                    raise
             landed = local_path.stat().st_size
             if landed != expected:
                 raise ArtifactError(f"SMB download of {ref.wire} landed {landed} of {expected} bytes", ref=ref.wire)
@@ -404,6 +420,54 @@ def _reveal(value: Secret | str) -> str:
     return value.reveal() if isinstance(value, Secret) else str(value)
 
 
+def _overlapped(handle: Any, offset: int, end: int, in_flight: int) -> Iterator[bytes]:
+    """Read a file in order while keeping several requests outstanding.
+
+    Blocks are yielded in file order whatever order the server answers in, so
+    what has been written so far is always a prefix and a retry can resume.
+
+    **PARAMETERS:**
+        `handle` (Any): An open `smbprotocol.open.Open`, on a connection nothing else is using.  <br>
+        `offset` (int): First byte to read.  <br>
+        `end` (int): Offset to stop at.  <br>
+        `in_flight` (int): Most requests to have outstanding.  <br>
+
+    **RETURNS:**
+        `Iterator[bytes]`: Consecutive blocks from `offset`. Ends early if the file does.  <br>
+    """
+    connection, tree = handle.connection, handle.tree_connect
+    block = min(connection.max_read_size, _MAX_READ)
+    waiting: deque[tuple[int, int, Any, Callable[[Any], bytes]]] = deque()
+    while offset < end or waiting:
+        # Each request spends a credit and its answer grants more. Sending without
+        # one is a protocol error, and a server may grant fewer than were asked for.
+        spare = connection.sequence_window["high"] - connection.sequence_window["low"]
+        if offset < end and len(waiting) < in_flight and (spare > 0 or not waiting):
+            length = min(block, end - offset)
+            message, receive = handle.read(offset, length, send=False)
+            wanted = max(1, in_flight - len(waiting) - spare + 1)
+            sent = connection.send(message, sid=tree.session.session_id, tid=tree.tree_connect_id, credit_request=wanted)
+            waiting.append((offset, length, sent, receive))
+            offset += length
+            continue
+        start, length, sent, receive = waiting.popleft()
+        data = receive(sent)
+        yield data
+        while len(data) < length:
+            # Allowed to answer short, and the blocks after this one are already on their way.
+            start, length = start + len(data), length - len(data)
+            data = handle.read(start, length)
+            if not data:
+                return
+            yield data
+
+
+def _status(exc: BaseException) -> int | None:
+    """RETURNS: int | None: The NtStatus behind an error. `smbclient` calls it `ntstatus`; errors straight from `smbprotocol` call it `status`."""
+    found = getattr(exc, "ntstatus", None) or getattr(exc, "status", None)
+    return found if isinstance(found, int) else None
+
+
 def _is_contended(exc: BaseException) -> bool:
     """RETURNS: bool: Whether another handle held the file.
 
@@ -411,7 +475,7 @@ def _is_contended(exc: BaseException) -> bool:
     handle simply has to close. Listing a kind opens its directory and every
     sidecar, and the panel lists concurrently, so this happens routinely.
     """
-    return bool(getattr(exc, "ntstatus", None) == _SHARING_VIOLATION)
+    return _status(exc) == _SHARING_VIOLATION
 
 
 def _is_missing(exc: BaseException) -> bool:
@@ -427,7 +491,7 @@ def _is_missing(exc: BaseException) -> bool:
     **RETURNS:**
         `bool`: Whether the share said the path is not there.  <br>
     """
-    return isinstance(exc, FileNotFoundError) or getattr(exc, "ntstatus", None) in _NOT_FOUND or getattr(exc, "errno", None) == errno.ENOENT
+    return isinstance(exc, FileNotFoundError) or _status(exc) in _NOT_FOUND or getattr(exc, "errno", None) == errno.ENOENT
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -452,7 +516,7 @@ def _is_transient(exc: BaseException) -> bool:
     **RETURNS:**
         `bool`: Whether reconnecting and retrying is worth a try.  <br>
     """
-    if getattr(exc, "ntstatus", None) in _SESSION_GONE:
+    if _status(exc) in _SESSION_GONE:
         return True
     name = type(exc).__name__
     return isinstance(exc, (ConnectionError, BrokenPipeError, TimeoutError)) or "ConnectionClosed" in name or "Disconnect" in name

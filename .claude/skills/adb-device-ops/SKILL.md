@@ -120,7 +120,8 @@ set -o pipefail; { toybox nc -l -p 5599 || true; } | gzip -dc | tar xf - -C <roo
 
 - **Capture is verified on an AFTKA** (2026-12-25): 278MB in 22s, 11,775 members read end to end,
   `pipefail` honoured. Piping to a separate `gzip` does not truncate; only `tar -z` does.
-- **Restore is not yet verified on hardware**, nor is either direction on a Shield or an AFTS. Look for
+- **Restore is verified on an AFTKA** (2026-12-25): a 383MB build streamed and unpacked in 48s, the whole
+  deploy 57s. **Neither direction is verified on a Shield or an AFTS.** Look for
   "staging it instead" in the log: that is a stream failing and the old path taking over.
 - **The sender half-closes and waits.** toybox `nc` drops unread data once both ends are closed. For the
   same reason do not give *toybox* `nc` a `< /dev/null` on a restore; busybox `nc` needs it.
