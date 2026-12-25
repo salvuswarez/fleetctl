@@ -316,14 +316,41 @@ class SmbArtifactStore:
             return False
 
     def delete(self, ref: ArtifactRef) -> None:
-        """Remove `ref` and its sidecar. Absent artifacts are not an error."""
+        """Remove `ref` and its sidecar. Absent artifacts are not an error.
+
+        The artifact goes first: listings are built from artifacts, so a
+        sidecar left behind is invisible, while an artifact left without one
+        would list with no size, date or origin.
+
+        **RAISES:**
+            `ArtifactError`: If the artifact could not be removed, or the share still has it afterwards.  <br>
+        """
         import smbclient
 
-        for name in (ref.name, ref.meta_name):
-            try:
-                self._retry(lambda target=name: smbclient.remove(self._path(ref.kind, target), connection_cache=self._cache), self._cache)  # type: ignore[misc]
-            except Exception as exc:
-                LOGGER.debug("SMB delete skipped for %s: %s", name, exc)
+        path = self._path(ref.kind, ref.name)
+        try:
+            self._remove(path)
+            # A server only marks a file for deletion while another handle has
+            # it open, and answers success.
+            remains = bool(self._retry(lambda: smbclient.path.exists(path, connection_cache=self._cache), self._cache))
+        except Exception as exc:
+            raise ArtifactError(f"SMB delete failed for {ref.wire}: {exc}", ref=ref.wire) from exc
+        if remains:
+            raise ArtifactError(f"{ref.wire} is still on the share after deleting it; something may have it open", ref=ref.wire)
+        try:
+            self._remove(self._path(ref.kind, ref.meta_name))
+        except Exception as exc:  # noqa: BLE001 - the artifact is gone; its sidecar alone lists as nothing
+            LOGGER.warning("Deleted %s but not its sidecar: %s", ref.wire, exc)
+
+    def _remove(self, path: str) -> None:
+        """Delete `path`, treating only "it is not there" as success."""
+        import smbclient
+
+        try:
+            self._retry(lambda: smbclient.remove(path, connection_cache=self._cache), self._cache)
+        except Exception as exc:
+            if not _is_missing(exc):
+                raise
 
     def latest(self, kind: str) -> ArtifactRef:
         """RETURNS: ArtifactRef: The newest artifact under `kind`.

@@ -352,6 +352,45 @@ def test_exists_and_delete_behave(smb: _FakeSmb, tmp_path: Path) -> None:
     assert store.exists(ref) is False
 
 
+def test_a_delete_the_share_refuses_is_an_error(smb: _FakeSmb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every failure used to be logged at debug and read as deleted."""
+    # Arrange
+    from fleetctl.core.artifacts.ref import ArtifactRef
+
+    payload = tmp_path / "b.tar.gz"
+    payload.write_bytes(b"x")
+    ref = ArtifactRef(kind="builds", name="b.tar.gz")
+    store = _configured()
+    store.put(payload, ref)
+
+    def _refuse(path: str, **kwargs: Any) -> None:
+        raise PermissionError("STATUS_ACCESS_DENIED")
+
+    monkeypatch.setattr(smb, "remove", _refuse)
+
+    # Act / Assert
+    with pytest.raises(ArtifactError, match="ACCESS_DENIED"):
+        store.delete(ref)
+    assert len(store.list("builds")) == 1
+
+
+def test_a_delete_that_leaves_the_file_behind_is_an_error(smb: _FakeSmb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server answers success for a file another handle still holds open."""
+    # Arrange
+    from fleetctl.core.artifacts.ref import ArtifactRef
+
+    payload = tmp_path / "b.tar.gz"
+    payload.write_bytes(b"x")
+    ref = ArtifactRef(kind="builds", name="b.tar.gz")
+    store = _configured()
+    store.put(payload, ref)
+    monkeypatch.setattr(smb, "remove", lambda path, **kwargs: None)
+
+    # Act / Assert
+    with pytest.raises(ArtifactError, match="still on the share"):
+        store.delete(ref)
+
+
 def test_latest_picks_the_newest(smb: _FakeSmb, tmp_path: Path) -> None:
     # Arrange
     from fleetctl.core.artifacts.ref import ArtifactRef

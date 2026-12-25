@@ -14,11 +14,29 @@ from fleetctl.core.errors import ArtifactError
 # since allowing a leading dot would otherwise let it through.
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9.][A-Za-z0-9._-]{0,127}$")
 _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+# How a capture is named: the device it came from, then when.
+_CAPTURE_NAME = re.compile(r"^(?P<device>.+)_\d{8}_\d{6}\.(?:tar\.gz|tgz)$")
 
 
 def is_safe_segment(part: str) -> bool:
     """RETURNS: bool: Whether `part` is safe to use as one path segment."""
     return bool(_SAFE_SEGMENT.match(part)) and ".." not in part and part != "."
+
+
+def captured_device(name: str) -> str:
+    """Read which device a capture came from out of its name.
+
+    A build records only the capture it was made from, so once that capture is
+    deleted its name is all that still says whose build it is.
+
+    **PARAMETERS:**
+        `name` (str): A capture's filename or ``kind/name`` reference.  <br>
+
+    **RETURNS:**
+        `str`: The device id, or ``""`` when the name is not a capture's.  <br>
+    """
+    match = _CAPTURE_NAME.match(name.rsplit("/", 1)[-1])
+    return match["device"] if match else ""
 
 
 def sanitize(name: str) -> str:
