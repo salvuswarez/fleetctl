@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from fleetctl.apps.kodi.spec import APP_ID, state_spec
 from fleetctl.core.effects import Capability, Effect
 from fleetctl.core.errors import FleetError
+from fleetctl.core.inventory.device import Device
 from fleetctl.core.workflow.step import DeviceStepContext, StepResult, StepSpec
 
 LOGGER = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ def apply_device_config(context: DeviceStepContext) -> StepResult:
     **RAISES:**
         `FleetError`: If the configured values are malformed.  <br>
     """
+    validate_device_config(context.device)
     device_vars = context.device.app_vars("kodi")
     display = device_vars.get("display") or {}
     settings = device_vars.get("settings") or {}
@@ -53,17 +55,39 @@ def apply_device_config(context: DeviceStepContext) -> StepResult:
     changes: list[str] = []
 
     if display:
-        validate_display(display)
         changes.extend(_apply_file(context, root, posixpath.join("userdata", GUISETTINGS), _display_overrides(display)))
 
     for relative, overrides in settings.items():
-        if not isinstance(overrides, Mapping):
-            raise FleetError(f"{context.device.id}: vars.kodi.settings.{relative} must be a mapping of setting id to value")
         changes.extend(_apply_file(context, root, posixpath.join("userdata", str(relative)), {str(k): str(v) for k, v in overrides.items()}))
 
     for change in changes:
         context.handle.log(f"  {change}")
     return StepResult(summary=f"{context.device.id}: applied {len(changes)} per-device change(s)", facts={"changes": len(changes)})
+
+
+def validate_device_config(device: Device) -> None:
+    """Check a device's stored `vars.kodi` without touching the device.
+
+    A deploy calls this before it replaces anything: found afterwards, a
+    malformed value leaves the shared build running without the device's own
+    settings.
+
+    **PARAMETERS:**
+        `device` (Device): The device whose stored config to check.  <br>
+
+    **RAISES:**
+        `FleetError`: If the configured values are malformed.  <br>
+    """
+    device_vars = device.app_vars("kodi")
+    display = device_vars.get("display") or {}
+    settings = device_vars.get("settings") or {}
+    if display:
+        validate_display(display)
+    if not isinstance(settings, Mapping):
+        raise FleetError(f"{device.id}: vars.kodi.settings must be a mapping of settings file to values")
+    for relative, overrides in settings.items():
+        if not isinstance(overrides, Mapping):
+            raise FleetError(f"{device.id}: vars.kodi.settings.{relative} must be a mapping of setting id to value")
 
 
 def validate_display(display: Mapping[str, Any]) -> None:
@@ -106,6 +130,7 @@ def _apply_file(context: DeviceStepContext, root: str, relative: str, overrides:
         context.transport.get(remote, local)
     except FleetError as exc:
         LOGGER.info("Skipping %s on %s: %s", relative, context.device.id, exc)
+        context.handle.log(f"  {relative}: could not be read, so this device's own settings for it were not applied")
         return []
 
     try:

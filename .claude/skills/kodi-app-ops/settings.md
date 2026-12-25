@@ -52,6 +52,18 @@ Do not add a `<cache>` block to `advancedsettings.xml`, and do not trust one you
 the Kodi version first. That file is still load-bearing: on this fleet it holds the MySQL
 `<videodatabase>` block, so it must be **merged into, never replaced**.
 
+### Frame-rate matching and "Sync playback to display" do not mix on a Fire TV stick
+
+Observed 2026-12-25 on an AFTKA (Fire OS 9, Kodi 21.3). Kodi sees 23.976/24Hz modes only when Fire
+OS's **Match Original Frame Rate** is on. With it on and `videoplayer.usedisplayasclock` true, a 24fps
+film opened, switched the display, and stayed at 0:00 while `kodi.log` filled with
+`OutputPicture - timeout waiting for buffer`. With sync off, the same film played. Check that the
+playback *position* advances: the display switching proves nothing. Set it per device in
+`vars.kodi.settings` (`guisettings.xml`), because the shared build carries sync on.
+
+Umbrella caches each title's filtered source list (`cache.providers`, 48h here), so a changed quality
+limit does nothing for a title searched before it. Test with a title nobody has searched.
+
 ### A stripped setting must be creatable on reapply
 
 `StripDeviceSettings` removes hardware-specific settings from a build and `kodi.apply_device_config`
@@ -59,6 +71,9 @@ puts each device's own values back. The two only compose if reapply can **create
 not in the file — the settings a device most needs to override are precisely the ones the strip
 removed. `_apply_file` originally skipped an absent setting, silently reducing per-device display
 calibration to a no-op. It now creates the element.
+
+`kodi.deploy` reapplies `vars.kodi` itself (since 0.3.50). It used to be only the workflows' next
+step, so a deploy started on one device lost that device's settings and still reported success.
 
 **Still open:** `apply_overscan` (`apps/kodi/device_config.py`) has **no production caller**. It is
 defined and unit-tested and nothing invokes it, so `overscan` in `vars.kodi.display` is recorded by
