@@ -19,9 +19,11 @@ push_via_netcat: true
 # Capture VERIFIED on an AFTKA 2026-12-25: a 278MB profile in 22s, 11,775
 # members read end to end, against about four minutes staged.
 # Restore VERIFIED on an AFTKA the same day: a 383MB build in 48s, no fallback.
-# Either direction on an AFTS NOT yet run on hardware. On here
-# regardless because a stream is checked before it replaces anything, and one
-# that fails is redone by staging, which costs time and nothing else.
+# Both VERIFIED on an AFTS, also that day: a 383MB build restored in 112s, and a
+# 377MB capture in 278s, which is SLOWER than the 235s it took staged. Its gzip
+# gives the same bytes with and without `-1`, so the fast level buys nothing.
+# A stream is checked before it replaces anything, and one that fails is redone
+# by staging, which costs time and nothing else.
 stream_archives: true
 
 # `pm disable-user` is blocked for many system packages from a non-root shell
